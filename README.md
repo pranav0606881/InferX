@@ -2,7 +2,7 @@
 
 InferX is a learning project for building an LLM inference server with pretrained Qwen weights. The original planning conversations called it **TinyServe**. The engineering question is how to serve several users efficiently when model compute and memory are shared.
 
-**Current checkpoint — Phase 4, concurrency.** Simulated waits and CPU-bound prime counting have been measured. The first native C++ experiment uses OpenMP. Next we will study synchronization and bounded work queues for a C++ worker pool.
+**Phase 4 complete.** The bounded [RequestQueue](cpp/request_queue.h) and [ThreadPool](cpp/thread_pool.h) support concurrent submission, sleeping workers and graceful shutdown. [Results and commands](#phase-4-progress) · [Hinglish walkthrough](docs/walkthrough.md#8-phase-4-worker-pool). Phase 5 starts with attention.
 
 **What works end to end today?** A valid request to `POST /generate` returns the prompt unchanged. The HTTP handler does not yet invoke the queue, engine or model. Text generation and concurrent inference remain open milestones.
 
@@ -17,6 +17,7 @@ InferX is a learning project for building an LLM inference server with pretraine
 | Why we ran the same computation in Python and C++ | [CPU work and the GIL](docs/walkthrough.md#3-python-cpu-work) |
 | How the 159-line C++ benchmark runs | [OpenMP walkthrough](docs/walkthrough.md#4-cpp-and-openmp) |
 | How to defend the numbers and debug failures | [Results and interview practice](docs/walkthrough.md#5-results-and-interview-practice) |
+| Why two workers can lose an update or compete for the last request | [Race conditions and synchronization](docs/walkthrough.md#6-race-conditions-and-synchronization) |
 
 Use the [implementation notes](#implementation-notes) to understand the code, the [experiment log](#phase-4-experiment-log) to reproduce results, and the [roadmap](#milestone-roadmap) to choose the next task. Progress follows working milestones without a fixed deadline.
 
@@ -134,7 +135,7 @@ g++ build/cpu_bound.o -lgomp -o build/cpu_bound.exe
 .\build\cpu_bound.exe
 ```
 
-Local MinGW GCC 6.3.0 uses the Win32 thread model. A compile probe failed for std::thread. The default OpenMP link requested a missing pthread import library, so the commands above compile with OpenMP and link directly to the installed GNU OpenMP runtime. Verify standard thread support with a compatible compiler before building the custom pool.
+Local MinGW GCC 6.3.0 uses the Win32 thread model. The default OpenMP link requested a missing pthread import library, so the commands above link directly to the GNU OpenMP runtime. This compiler also failed the std::thread and std::mutex probes. The [C++ queue](docs/walkthrough.md#7-cpp-request-and-requestqueue) passed with portable LLVM-MinGW instead.
 
 #### Recorded run on the same Intel CPU
 
@@ -153,6 +154,37 @@ Times are milliseconds, median [minimum, maximum] of five runs per configuration
 **InferX decision.** Keep C++ concurrency as a project component. Use a bounded C++ worker queue to study synchronization, backpressure and shutdown. Profile actual tokenization and model operations before wiring the pool into serving. PyTorch can release the GIL and use native threads internally. Extra workers could oversubscribe the CPU. These prime timings establish no Qwen throughput claim.
 
 **Interview prediction — Will 100 threads run simultaneously on 22 logical processors?** The OS can schedule up to 22 hardware execution contexts at once on this machine. Other runnable threads wait for CPU time. On GIL-enabled CPython, only one thread at a time executes Python bytecode in a shared interpreter.
+
+### Experiment 3 — Can two atomic operations lose an update?
+
+[OpenMP example](cpp/experiments/lost_update.cpp) · [Hinglish dry run and build commands](docs/walkthrough.md#6-race-conditions-and-synchronization)
+
+Two workers each incremented two counters starting at 10. A barrier forced both workers to read the first counter before either wrote back. Separate atomic reads and writes produced 11. One atomic increment per worker produced 12 on the second counter. Both checks passed. This demonstrates a logical error without introducing a C++ data race.
+
+## Phase 4 progress
+
+| Milestone | Status | Evidence or remaining work |
+|---|---|---|
+| Python concurrency and GIL | Complete | Compared simulated waits with CPU-bound prime counting |
+| C++ OpenMP | Complete | Verified per-chunk results and 41,538 primes with 1, 2 and 4 workers |
+| Race conditions and synchronization | Complete | Reproduced a lost update and verified the atomic fix |
+| Thread-safe C++ FIFO | Complete | Four producers and four consumers removed 20,000 unique IDs exactly once in a local run |
+| Blocking dequeue and bounded submission | Complete | Workers wait on a condition variable. Full and closed queues reject work. |
+| Worker pool and shutdown | Complete | Verified idle shutdown, draining, repeated shutdown, overload and handler failure recovery |
+| Python processes and asyncio | Complete | [Comparison](experiments/concurrency/compare.py) verified all 16 prime chunks and measured asynchronous waits |
+
+[Pool verification](tests/test_thread_pool.cpp) recorded 20,000 unique tasks exactly once in 28.40 ms with four producers, four workers and 128 waiting slots. This single run includes startup, retries, bookkeeping and shutdown. It measures synthetic tasks only. The five Python suites below passed 17 tests.
+
+One Windows run measured waits of 451.4 ms sequential, 301.4 ms threaded and 306.9 ms asyncio. Serial prime counting took 2055.23 ms. Fresh process pools with 1, 2 and 4 workers took 2566.07, 1454.20 and 1173.88 ms including startup and teardown. All returned 41,538 primes.
+
+Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20240619) x86_64 UCRT unpacked under build for the worker pool. The local VS Code build task and IntelliSense configuration use this compiler. Both build and .vscode are ignored by Git. Keep assertions enabled for the test.
+
+```powershell
+.\build\llvm-mingw-20240619-ucrt-x86_64\bin\clang++.exe -std=c++14 -Wall -Wextra -static tests/test_thread_pool.cpp -o build/test_thread_pool.exe
+.\build\test_thread_pool.exe
+.\.venv\Scripts\python.exe -m experiments.concurrency.compare
+.\.venv\Scripts\python.exe -m pytest -q tests/test_compare.py tests/test_scheduler.py tests/test_tokenizer.py tests/test_concurrency_baseline.py tests/test_cpu_bound.py
+```
 
 ## Milestone roadmap
 

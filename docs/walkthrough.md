@@ -392,14 +392,121 @@ Simplified C++ source ka recorded run. Each row summarizes five measurements. Ye
 
 **Why Python and C++ both?** “I first tested whether Python threads could overlap blocked work. Then I kept the Python harness and replaced sleeping with arithmetic. Finally I measured the same arithmetic with native workers. This separated the scheduling question from the choice of implementation language.”
 
-**Why a custom pool after OpenMP?** “OpenMP distributes a known set of loop iterations. A server accepts requests over time. I want explicit control over admission, queue limits, cancellation and shutdown. The custom pool is the next design exercise. I will measure its benefit before connecting it to inference.”
+**Why a custom pool after OpenMP?** “OpenMP distributes a known set of loop iterations. A server accepts requests over time. I want explicit control over admission, queue limits, cancellation and shutdown. The pool now handles bounded admission and shutdown. Cancellation remains future work. I will measure its benefit before connecting it to inference.”
 
 **Which result can you defend?** “On my CPU, four OpenMP workers reduced the median for a fixed prime-counting workload from 120 ms to 33 ms. All trials returned 41,538 primes. I haven't measured Qwen generation throughput yet.”
 
 **What would you measure next?** “I would first verify correctness under multiple producers and consumers. For inference I would track queue delay, time to first token, tokens per second and high-percentile latency with fixed prompts and generation limits. I would record PyTorch's native thread count to detect oversubscription.”
 
-### Next implementation checkpoint
+## 6. Race conditions and synchronization
 
-Start with the Day 1 queue. Draw two consumers competing for the last request. Decide exactly which operations must be protected together. Then design a bounded C++ queue where workers sleep when empty, producers receive a clear response when full, and shutdown wakes waiting workers. Keep expensive computation outside the queue lock. Verify that each accepted task finishes exactly once before measuring performance.
+**Status** — Counter experiment compile aur verify ho gaya. Queue ka dry run future pool ka design example hai.
 
-[Back to the project roadmap](../README.md#milestone-roadmap)
+### Last request ka owner kaun hai?
+
+[RequestQueue.dequeue](../app/scheduler.py#L10) mein empty check aur popleft alag steps hain. [run_burst](../experiments/concurrency/baseline.py#L56) mein submitting thread dono steps karta hai. Future pool mein imagine karo ki workers khud queue se kaam lete hain.
+
+| Step | T1 | T2 | Queue |
+|---|---|---|---|
+| 1 | Check kiya, A available hai | — | [A] |
+| 2 | — | Check kiya, A available hai | [A] |
+| 3 | A remove kiya | — | [] |
+| 4 | — | popleft par IndexError | [] |
+
+Step 2 par T2 ka observation sahi tha. Usne A reserve nahi kiya tha. Agar T2 ka check step 3 ke baad hota toh woh None return karta. Jab correctness threads ke steps ke order par depend kare, us bug ko **race condition** kehte hain.
+
+**Mutex** ek lock hai jise ek waqt par ek thread hold kar sakta hai. Same queue ke sab users same mutex follow karein. Lock ke andar protected steps ko **critical section** kehte hain. T1 lock le, check kare, A ko apne local task mein le, queue se remove kare aur lock release kare. T2 ab lock lekar fresh check karega. Empty queue par nonblocking dequeue empty result dega. Blocking worker wait karega.
+
+Task execute karne se pehle lock chhodo. Agar A 300 ms leta hai aur B already queued hai, lock hold karne se T2 ko B nikaalne ke liye bhi A ka wait karna padega.
+
+### Counter se C++ memory rules samjho
+
+[count_primes](../cpp/experiments/cpu_bound.cpp#L31) mein har call ka apna count hai. [Line 88](../cpp/experiments/cpu_bound.cpp#L88) par har chunk ek distinct int mein likhta hai. Parallel region complete hone ke baad main thread sum karta hai. Is design mein har prime par lock lene ki zarurat nahi padti.
+
+Ab imagine karo do workers ek shared completed counter ko ek-ek baar increment karte hain. Read, add aur write ko conceptual steps samjho. Compiler ke exact instructions vary kar sakte hain.
+
+| Step | T1 | T2 | Shared value |
+|---|---|---|---:|
+| 1 | Read 10 | — | 10 |
+| 2 | — | Read 10 | 10 |
+| 3 | Local result 11 | Local result 11 | 10 |
+| 4 | Write 11 | — | 11 |
+| 5 | — | Write 11 | 11 |
+
+Expected 12 tha. Ek update lose ho gaya. Ordinary C++ int par different threads ke conflicting accesses mein kam se kam ek write ho, kam se kam ek access non-atomic ho aur dono ke beech happens-before ordering na ho, toh **data race** hai. Happens-before matlab language ke rules se ek operation doosre se pehle ordered hai. Same mutex ka unlock aur uske baad successful lock aisi ordering de sakte hain. Data race se undefined behavior hota hai, isliye table possible outputs ki guarantee nahi deti.
+
+### Lost update experiment
+
+Open [lost_update.cpp](../cpp/experiments/lost_update.cpp). Dono workers dono counters ko ek-ek baar increment karte hain. Do separate counters use karne se beech mein reset ya extra synchronization nahi chahiye.
+
+| Lines | Kya hota hai aur kyun |
+|---|---|
+| 6–11 | Dynamic team adjustment disable karo. Parallel block ke bahar banaye dono counters shared hain. Dono 10 se start hote hain. |
+| 13–18 | Two workers request karo. `single` ki wajah se sirf ek member actual team size record karta hai. Iske baad dono members remaining block chalate hain. |
+| 20–23 | Block ke andar har worker ki apni localCopy hai. Atomic read sirf next statement protect karta hai. |
+| 25–26 | Barrier par pehle pahunchne wala worker doosre ka wait karta hai. Ab dono copies 10 hain. Yahan barrier jaan-boojhkar problematic order reproduce karta hai. |
+| 28–30 | Har worker privately 11 calculate karta hai. Atomic write old value ko replace karta hai. Doosri write bhi 11 hai. |
+| 32–35 | Atomic update poora increment protect karta hai. Pehla increment 10 ko 11 aur doosra 11 ko 12 banata hai. Kaun pehle aaya, farq nahi padta. |
+| 37–58 | Parallel region ke baad actual worker count verify karo. Agar split result 11 ya atomic result 12 se alag ho toh program failure report karta hai. |
+
+**Interview question — Barrier hata dein toh kya bug fix hoga?** Agar T1 ki write ke baad T2 read kare toh 12 mil sakta hai. Dono pehle read karein toh 11 ab bhi possible hai. Barrier hataane se guarantee khatam hoti hai. Correct fix poore increment ko atomic banana hai.
+
+PowerShell mein project root se run karo. MinGW ke two-stage build ka reason [README](../README.md#reproduce-from-the-repository-root) mein hai.
+
+```powershell
+New-Item -ItemType Directory -Force build | Out-Null
+g++ -std=c++14 -O2 -Wall -Wextra -fopenmp -c cpp/experiments/lost_update.cpp -o build/lost_update.o
+g++ build/lost_update.o -lgomp -o build/lost_update.exe
+.\build\lost_update.exe
+```
+
+Observed output on MinGW GCC 6.3.0, exit code 0
+
+```text
+Workers: 2
+Initial value: 10
+Expected after two increments: 12
+Separate atomic read and write: 11
+Atomic increment: 12
+```
+
+### Interview practice aur thread pool design
+
+- **Kya end barrier lost update fix karega?** Sab workers finish ho jayenge, lekin overwrite ho chuki value recover nahi hogi.
+- **Kya atomic queue size enough hai?** Capacity 1 aur size 0 par do producers same free slot dekh sakte hain. Simple design mein closed check, capacity check aur enqueue same mutex ke andar karo.
+- **Worker empty queue par CPU kaise bachayega?** Condition variable par wait karte waqt mutex release hota hai. Wake hone par lock dobara milta hai. Work available ya queue closed hone ki condition phir check karo. Koi aur worker task le chuka ho sakta hai.
+- **Shutdown kaise test karenge?** Proposed policy mein full ya closed queue new work reject karegi. Close par sab waiters ko jagao. Accepted tasks drain karo, closed aur empty par workers exit karein, phir join karo. Unique IDs se verify karo ki har accepted task exactly once execute hua aur rejected IDs execute nahi hui.
+
+Portable LLVM-MinGW par std::thread aur std::mutex queue ke saath verify ho gaye. Blocking queue mein std::condition_variable bhi verify hua.
+
+## 7. Cpp Request and RequestQueue
+
+[Request](../cpp/request.h) aur [RequestQueue](../cpp/request_queue.h) C++14 headers hain. Inhe use karne ke liye caller apni .cpp file mein `#include "request_queue.h"` likhe agar file cpp folder mein hai. Header mein main nahi hai. Abhi Python API se connection nahi hai.
+
+### Request ko padho
+
+| Line | Meaning |
+|---|---|
+| 1 | #pragma once se compiler ek translation unit mein header ki definition repeat nahi karta. |
+| 3 | string header se std::string milti hai. |
+| 5–6 | struct Request ek type define karta hai. Members default se public hote hain. |
+| 7–8 | request_id aur prompt apni strings store karte hain. Braces mein values isi order mein do. |
+| 9 | Closing brace aur semicolon type definition complete karte hain. |
+
+### RequestQueue ko padho
+
+[request_queue.h](../cpp/request_queue.h) mein default capacity 1024 waiting requests hai. Pool constructor explicit capacity leta hai. Zero capacity invalid hai. enqueue same mutex ke andar closed, phir full check karta hai. Accepted par copy push hoti hai aur lock release ke baad notify_one hota hai.
+
+dequeue empty par false deta hai. wait_dequeue unique_lock lekar closed ya work available hone tak wait karta hai. Wait ke dauran mutex release hota hai. Wake-up par predicate dobara check hota hai. Dono methods pop_locked mein oldest request move karke remove karte hain. False par output unchanged hai. size aur is_empty snapshots hain.
+
+**Interview — Deadlock kaise avoid kiya?** Lock hold karte waqt public is_empty dobara same mutex leta. Isliye private helper direct container access karta hai. Worker handler aur join queue lock ke bahar chalte hain.
+
+## 8. Phase 4 worker pool
+
+[thread_pool.h](../cpp/thread_pool.h) fixed workers create karta hai. Har worker ka apna Request object hai. Handler concurrent calls support kare aur request reference callback ke baad retain na kare. Exception par failed count badhta hai aur worker next request leta hai. Automatic retry nahi hota.
+
+[Verification](../tests/test_thread_pool.cpp) mein one worker aur one waiting slot ka dry run follow karo. A worker ko busy rakhta hai. B accept hota hai, C ko Full milta hai. A throw karta hai, worker B complete karta hai. Shutdown ke baad D ko Closed milta hai. Repeated shutdown safe hai.
+
+Owner shutdown par queue close karta hai, notify_all idle workers ko jagata hai. Pending tasks drain hone ke baad workers exit hote hain. Owner join karta hai. Handler apne pool ko shutdown nahi kar sakta. Pool destroy karne se pehle submitters finish karo. Handler permanently block kare toh shutdown bhi wait karega.
+
+[Python comparison](../experiments/concurrency/compare.py) mein asyncio.gather waits overlap karta hai. ProcessPoolExecutor 16 ranges distribute karta hai. Windows worker import par main guard recursive process creation rokta hai. [Commands aur results](../README.md#phase-4-progress) mein measured times hain. Qwen integration future phase mein hogi.
