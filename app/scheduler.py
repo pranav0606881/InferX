@@ -1,9 +1,6 @@
 from collections import deque
 from typing import Deque, Optional
-
 from .request import Request
-
-
 class RequestQueue:
     def __init__(self) -> None:
         self.queue: Deque[Request] = deque()

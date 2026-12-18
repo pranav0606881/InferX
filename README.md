@@ -1,0 +1,178 @@
+# InferX
+
+InferX is a learning project for building an LLM inference server with pretrained Qwen weights. The original planning conversations called it **TinyServe**. The engineering question is how to serve several users efficiently when model compute and memory are shared.
+
+**Current checkpoint — Phase 4, concurrency.** Simulated waits and CPU-bound prime counting have been measured. The first native C++ experiment uses OpenMP. Next we will study synchronization and bounded work queues for a C++ worker pool.
+
+**What works end to end today?** A valid request to `POST /generate` returns the prompt unchanged. The HTTP handler does not yet invoke the queue, engine or model. Text generation and concurrent inference remain open milestones.
+
+## How to use this guide
+
+**[Open the detailed code walkthrough in Hinglish](docs/walkthrough.md)** to follow the current implementation in execution order. Open the source beside the guide in VS Code. Use Ctrl+G to jump to a line.
+
+| If you want to understand… | Start here |
+|---|---|
+| Which file runs first and where Qwen fits | [Day 1 to Day 3](docs/walkthrough.md#1-entry-points) |
+| How one request moves through the queue and thread pool | [Python baseline](docs/walkthrough.md#2-python-baseline) |
+| Why we ran the same computation in Python and C++ | [CPU work and the GIL](docs/walkthrough.md#3-python-cpu-work) |
+| How the 159-line C++ benchmark runs | [OpenMP walkthrough](docs/walkthrough.md#4-cpp-and-openmp) |
+| How to defend the numbers and debug failures | [Results and interview practice](docs/walkthrough.md#5-results-and-interview-practice) |
+
+Use the [implementation notes](#implementation-notes) to understand the code, the [experiment log](#phase-4-experiment-log) to reproduce results, and the [roadmap](#milestone-roadmap) to choose the next task. Progress follows working milestones without a fixed deadline.
+
+## Implementation notes
+
+### Phase 1 — Represent and queue requests
+
+[Request](app/request.py) pairs a prompt with a request ID. Two users can send identical prompts, so the ID lets us distinguish their work. [RequestQueue](app/scheduler.py) appends to a deque and removes from the left. Both operations take O(1) time. Removing the first element of a Python list would shift the remaining elements.
+
+FIFO gives us a simple ordering rule. A long request can delay shorter requests behind it. Also, the current empty check followed by removal is a compound operation. Two consumers could both observe a nonempty queue before one removes the last item. Only one thread drains this queue in the baseline.
+
+**Interview question — Does FIFO guarantee completion order?** It controls dispatch order. With two workers, the second request may finish first.
+
+### Phase 2 — Validate inputs and understand tokenization
+
+[Schemas](app/schemas.py) validate the public request before expensive work begins. [FastAPI](app/main.py) exposes the endpoint. The [engine](app/engine.py) is a separate placeholder.
+
+| Field | Accepted input | Default |
+|---|---|---|
+| prompt | String of at least one character, including whitespace | Required |
+| max_tokens | Positive integer | 100 |
+| temperature | 0 through 2 inclusive | 0.7 |
+
+The [learning tokenizer](app/tokenizer.py) lowercases and splits words, then maps them to IDs. Unknown words and IDs raise errors. This makes vocabulary lookup easy to inspect, but loses capitalization and original spacing. Generation settings are validated only. A future scheduler must carry them through to decoding.
+
+**Interview question — Why use a second tokenizer for Qwen?** Each model embedding row corresponds to a specific token ID learned during training. Our word IDs have different meanings. Qwen needs its matching tokenizer.
+
+### Phase 3 — Load pretrained weights
+
+[ModelLoader](app/model_loader.py) loads Qwen/Qwen2.5-0.5B-Instruct and its tokenizer on CPU in float32, sets evaluation mode and clears both references on failure. CPU provides a baseline before Intel acceleration experiments.
+
+The historical Day 3 run of [test_model_run.py](tests/test_model_run.py) reported 494,032,768 parameters and 151,665 tokenizer entries. This script checks loading and prints metadata. It does not generate a token. The weights alone require roughly 1.84 GiB at four bytes per parameter, before activations, caches and runtime overhead.
+
+**Interview question — Is eval() enough for inference?** It changes training-sensitive layer behavior such as dropout. Gradient tracking is a separate concern. Use an inference context when implementing the forward pass.
+
+### Target request path
+
+1. Validate the prompt and generation limits, assign an ID and apply admission limits.
+2. Tokenize using Qwen's vocabulary and queue the request.
+3. Select a batch that fits the available compute and KV cache budget.
+4. Process the prompt once (prefill), then decode successive tokens using cached keys and values.
+5. Stream output, stop on completion or cancellation, release memory and record metrics.
+
+The first integrated milestone is to submit two prompts, generate text for each and return each result to the correct caller.
+
+## Phase 4 experiment log
+
+### Experiment 1 — How much latency comes from waiting?
+
+Run the following from the repository root in PowerShell using the existing Windows virtual environment.
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.concurrency.baseline
+.\.venv\Scripts\python.exe -m pytest -q tests/test_scheduler.py tests/test_tokenizer.py tests/test_concurrency_baseline.py
+```
+
+For a fresh environment, [requirements.txt](requirements.txt) currently lists only the model dependencies. The tests above also require pytest. The API uses FastAPI and Pydantic and needs an ASGI server such as Uvicorn to serve HTTP.
+
+**Setup.** The [benchmark](experiments/concurrency/baseline.py) preloads A, B and C with simulated waits of 300, 50 and 100 ms. All share one arrival timestamp. The sequential run calls each task directly. The threaded run uses three ThreadPoolExecutor workers. The submitting thread drains the FIFO in both cases.
+
+**Measurement.** A monotonic performance counter measures elapsed time including waits. Queue construction is excluded. Thread startup is included. Results appear in submission order, so the burst ends at the maximum finish time across all requests.
+
+| Metric | Calculation |
+|---|---|
+| Wait | Start minus arrival, including dispatch overhead |
+| Service | Finish minus start |
+| Latency | Wait plus service |
+| Burst throughput | Completed requests divided by seconds until the last completion |
+
+**Recorded run.** Windows, Python 3.13.14, Intel Core Ultra 7 155H, 16 physical cores and 22 logical processors. All times below are milliseconds.
+
+| Request | Sequential wait | Service | Latency | Threaded wait | Service | Latency |
+|---|---:|---:|---:|---:|---:|---:|
+| A | 0.0 | 300.4 | 300.4 | 0.3 | 300.3 | 300.6 |
+| B | 300.4 | 50.3 | 350.7 | 0.5 | 50.3 | 50.8 |
+| C | 350.7 | 100.3 | 451.0 | 0.5 | 100.2 | 100.7 |
+
+| Metric | Sequential | Three workers |
+|---|---:|---:|
+| Burst duration | 451.0 ms | 300.6 ms |
+| Mean latency | 367.4 ms | 150.7 ms |
+| Throughput | 6.65 requests/s | 9.98 requests/s |
+
+**Interpretation.** B spent about 50 ms in service in both runs. Its latency fell by almost 300 ms because it could start while A waited. This illustrates head-of-line blocking. The longest task sets a 300 ms lower bound on the burst, so ideal speedup for these indivisible tasks is 450 / 300 = 1.5×.
+
+**Limits.** Sleep releases the GIL on standard CPython. These results show that waits overlap. A single three-request burst cannot establish sustained throughput, tail latency or Qwen speedup. Native PyTorch operations can use their own worker threads. Additional request threads may compete for cores and memory bandwidth.
+
+**Verification.** The recorded run passed 11 tests across the [queue](tests/test_scheduler.py), [tokenizer](tests/test_tokenizer.py) and [concurrency](tests/test_concurrency_baseline.py) suites. A fake clock verifies exact wait calculations. A barrier requires both workers to arrive before either can proceed, avoiding a fragile timing threshold. Empty input and invalid worker counts are covered.
+
+### Experiment 2 — Can threads speed up CPU work?
+
+1. **Fix the workload.** [Python](experiments/concurrency/cpu_bound.py) reuses the burst harness. [C++](cpp/experiments/cpu_bound.cpp) runs the same trial division algorithm. Divide [0, 500000) into 16 disjoint ranges regardless of worker count. A composite number has a factor at most its square root, so testing stops when the divisor squared exceeds the candidate. This simple kernel keeps computation visible.
+2. **Control shared state.** Each task counts locally and writes one distinct result slot. Python waits for the executor and C++ waits at the end of the parallel region before reading results. Concurrent increments of one ordinary C++ counter would be a data race with undefined behavior. A lock on every prime would serialize frequent updates.
+3. **Schedule the work.** Larger candidates can require more divisions. OpenMP's dynamic schedule assigns a new chunk to a free worker. Smaller chunks improve balance at the cost of more dispatch operations. The runtime manages workers for this experiment.
+4. **Check correctness before timing conclusions.** Every timed run verified 41,538 primes and matched its language's single-worker counts per chunk. C++ checked actual team sizes. [Python tests](tests/test_cpu_bound.py) cover squares, boundaries and uneven splits. All 15 tests in the four listed suites passed.
+
+#### Reading the C++ benchmark
+
+Start at `main()`. The outer loop picks 1, 2 or 4 workers. The inner loop repeats that configuration five times. Inside the OpenMP loop, follow one chunk into `count_primes()`, then one number into `is_prime()`. For example, chunk 0 checks 0 through 31,249. Chunk 1 begins at 31,250.
+
+After the parallel block, the main thread adds the 16 counts and checks them against the first one-worker run. After five runs it sorts the times, takes the middle value and divides the one-worker median by that value to calculate speedup.
+
+The readability rewrite passed all 15 runs with 41,538 primes each. Median times were 120 ms (1 worker), 67 ms (2 workers) and 33 ms (4 workers). The earlier comparison below remains a separate measurement. Timing varies between runs.
+
+#### Reproduce from the repository root
+
+Use PowerShell with the existing Python 3.13 environment and MinGW on PATH. Run the benchmarks separately on an idle machine.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_scheduler.py tests/test_tokenizer.py tests/test_concurrency_baseline.py tests/test_cpu_bound.py
+.\.venv\Scripts\python.exe -m experiments.concurrency.cpu_bound
+New-Item -ItemType Directory -Force build | Out-Null
+g++ -std=c++14 -O2 -Wall -Wextra -fopenmp -c cpp/experiments/cpu_bound.cpp -o build/cpu_bound.o
+g++ build/cpu_bound.o -lgomp -o build/cpu_bound.exe
+.\build\cpu_bound.exe
+```
+
+Local MinGW GCC 6.3.0 uses the Win32 thread model. A compile probe failed for std::thread. The default OpenMP link requested a missing pthread import library, so the commands above compile with OpenMP and link directly to the installed GNU OpenMP runtime. Verify standard thread support with a compatible compiler before building the custom pool.
+
+#### Recorded run on the same Intel CPU
+
+Times are milliseconds, median [minimum, maximum] of five runs per configuration. Speedup divides the one-worker median by the current median within each language.
+
+| Workers | CPython 3.13.14 | Speedup | C++ OpenMP | Speedup |
+|---|---:|---:|---:|---:|
+| 1 | 3986.27 [3839.41, 4089.45] | 1.00× | 114 [108, 123] | 1.00× |
+| 2 | 4121.59 [3941.49, 4160.43] | 0.97× | 56 [54, 60] | 2.04× |
+| 4 | 4355.86 [4138.87, 4539.13] | 0.92× | 29 [28, 34] | 3.93× |
+
+**Interview question — Why did sleep scale while prime counting slowed down?** The Global Interpreter Lock protects CPython interpreter state. This run reported `sys._is_gil_enabled() == True`. Sleeping releases the lock. The trial division loop continuously needs it, so threads take turns executing Python bytecode. Scheduling, executor overhead and lock handoffs can add time. The measurements do not isolate those individual costs.
+
+**Why compare speedups within each language?** Native OpenMP workers can execute arithmetic on multiple cores simultaneously. Compiled integer operations also have different costs from Python operations. Python timings include queue setup and pool teardown, with a fresh executor for each threaded run. OpenMP times the parallel region and can reuse runtime threads. Cold and warm startup costs were not measured separately. Small deviations such as 2.04× on two workers warrant more trials.
+
+**InferX decision.** Keep C++ concurrency as a project component. Use a bounded C++ worker queue to study synchronization, backpressure and shutdown. Profile actual tokenization and model operations before wiring the pool into serving. PyTorch can release the GIL and use native threads internally. Extra workers could oversubscribe the CPU. These prime timings establish no Qwen throughput claim.
+
+**Interview prediction — Will 100 threads run simultaneously on 22 logical processors?** The OS can schedule up to 22 hardware execution contexts at once on this machine. Other runnable threads wait for CPU time. On GIL-enabled CPython, only one thread at a time executes Python bytecode in a shared interpreter.
+
+## Milestone roadmap
+
+| Phase | Work | Evidence of completion |
+|---|---|---|
+| 1–3 | Foundations, validation and model loading | Queue and tokenizer tests passed, model load recorded. API validation tests remain open. |
+| 4 | Concurrency, synchronization, processes, asyncio and C++ thread pool | Compare workloads, reproduce and fix a race, verify bounded submission and graceful shutdown |
+| 5–7 | Attention, prefill, decode, greedy generation and sampling | Generate text, compare greedy tokens with a reference and test stopping rules |
+| 8–10 | KV cache, paged allocation and prefix reuse | Compare cached and uncached outputs, test block reuse and reclamation |
+| 11–12 | Scheduling and continuous batching | Admit and retire requests during decoding, measure fairness and throughput |
+| 13 | Python and C++ integration | Benchmark a candidate hot path including binding overhead before adopting it |
+| 14–15 | API compatibility, streaming, cancellation and backpressure | Test concurrent clients, overload behavior, disconnects and resource cleanup |
+| 16–17 | Quantization, Intel GPU and NPU feasibility | Compare supported configurations with CPU on quality, latency and memory |
+| 18–19 | Metrics and Next.js dashboard | Display live queue depth, time to first token, output token rate and tail latency |
+| 20–22 | Benchmarking, deployment, CI and final review | Reproduce the service and tests from a clean checkout and publish measured trade-offs |
+
+Potential follow-ups include speculative decoding, chunked prefill, SIMD, custom kernels and distributed serving. Prioritize them when profiling identifies a specific bottleneck.
+
+## Keeping the guide current
+
+When changing code, update the [walkthrough](docs/walkthrough.md) in the same change. Check the line references against the current source, follow one concrete input through the program, and label example values separately from observed results.
+
+Update this file alongside each milestone. Move the checkpoint, link the code, explain the problem and alternatives, record commands and measured results, and identify what remains unverified. Include an interview question that tests the decision. Keep earlier measurements with their workload and hardware so future comparisons remain meaningful.
