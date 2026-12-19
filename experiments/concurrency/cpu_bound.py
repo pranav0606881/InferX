@@ -3,15 +3,11 @@
 import sys
 from statistics import median
 from time import perf_counter
-
 from app.request import Request
 from experiments.concurrency.baseline import run_burst
-
 LIMIT = 500_000
 CHUNKS = 16
 EXPECTED = 41_538
-
-
 def count_primes(start: int, stop: int) -> int:
     """Count primes in [start, stop) using trial division."""
     count = 0

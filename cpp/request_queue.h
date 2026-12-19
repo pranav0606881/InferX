@@ -1,5 +1,4 @@
 #pragma once
-
 #include <cstddef>
 #include <condition_variable>
 #include <stdexcept>
@@ -7,9 +6,7 @@
 #include <mutex>
 #include <queue>
 #include "request.h"
-
 enum class SubmitResult { Accepted, Full, Closed };
-
 class RequestQueue
 {
 private:
@@ -48,24 +45,18 @@ public:
         available.notify_one();
         return SubmitResult::Accepted;
     }
-
-    // Return false on an empty queue and leave result unchanged.
-    bool dequeue(Request& result)
-    {
+    bool dequeue(Request& result){
         std::lock_guard<std::mutex> lock(queue_mutex);
-
         return pop_locked(result);
     }
 
-    bool wait_dequeue(Request& result)
-    {
+    bool wait_dequeue(Request& result){
         std::unique_lock<std::mutex> lock(queue_mutex);
         available.wait(lock, [this] { return closed || !requests.empty(); });
         return pop_locked(result);
     }
 
-    void close()
-    {
+    void close(){
         {
             std::lock_guard<std::mutex> lock(queue_mutex);
             closed = true;
@@ -73,14 +64,11 @@ public:
         available.notify_all();
     }
 
-    std::size_t size() const
-    {
+    std::size_t size() const{
         std::lock_guard<std::mutex> lock(queue_mutex);
         return requests.size();
     }
-
-    bool is_empty() const
-    {
+    bool is_empty() const{
         std::lock_guard<std::mutex> lock(queue_mutex);
         return requests.empty();
     }
