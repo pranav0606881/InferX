@@ -538,12 +538,13 @@ The [loader](../app/model_loader.py) loads Qwen2.5-0.5B-Instruct and its tokeniz
 
 | Inspector lines | What to look for |
 |---|---|
-| 1-14 | Import PyTorch and the loader. Keep references to the loaded model and tokenizer. |
-| 15-33 | Print the architecture, vocabulary counts, widths, layers and heads. |
-| 34-62 | Inspect a single prompt and decode its IDs. |
-| 63-82 | Pad a batch and check both decoded prompts. |
-| 83-102 | Look up embeddings and compare them with the trained rows. |
-| 103-119 | Load Qwen once and run the inspections. |
+| 1-13 | Import dependencies and keep references to the loaded model and tokenizer. |
+| 14-30 | Print the architecture, vocabulary counts, widths, layers and heads. |
+| 31-56 | Inspect a single prompt and decode its IDs. |
+| 57-75 | Pad a batch and check both decoded prompts. |
+| 76-93 | Look up embeddings and compare them with the trained rows. |
+| 94-119 | Compare InferX RMSNorm with Qwen's layer 0 input normalization. |
+| 120-137 | Load Qwen once and run the inspections. |
 
 **Name and architecture.** Qwen2.5 identifies the model family, 0.5B rounds the number of learned values to half a billion, and Instruct indicates instruction tuning. The internal model type is `qwen2`. The class `Qwen2ForCausalLM` combines a decoder-only Transformer with a language modelling head. Causal means predictions at a position can use that position and earlier positions only.
 
@@ -743,4 +744,28 @@ Three of eight positions are padding, or 37.5%. Those vectors occupy 10,752 byte
 
 **Interview question.** Where is the last real token of the second prompt? With right padding it is at index 0. Index -1 selects padding. This matters when choosing which position predicts the next token.
 
-The inspection stops at input embeddings. The decoder layers and next-token prediction are still ahead.
+## 11. Phase 5.3 RMSNorm
+
+The first decoder block normalizes each token before attention. For a vector x of width D, each output feature is `y[i] = weight[i] * x[i] / sqrt(sum(x²) / D + eps)`. The mean square measures magnitude without subtracting the mean. Epsilon keeps the denominator positive even for an all-zero vector.
+
+**Dry run from the [tests](../tests/test_rmsnorm.py).** For [3, 4], the mean square is (9 + 16) / 2 = 12.5. With epsilon 0.000001 the denominator is about 3.535534. The normalized vector [0.848528, 1.131371] becomes [1.697056, 0.565685] after multiplying by [2, 0.5].
+
+### Read the [implementation](../app/rmsnorm.py)
+
+1. Convert to FP32 before squaring. Even 300 squared exceeds the largest finite FP16 value.
+2. Square each coordinate and average over the last axis. Keeping that axis changes [2, 4, 896] to [2, 4, 1], one mean square per position.
+3. Add epsilon and take the reciprocal square root. Multiplying by that value divides each feature by the same denominator for its token.
+4. Restore the input type before applying the learned scale vector. All positions share the same 896 scales. The output shape stays [2, 4, 896].
+
+### Verify with the loaded model
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_rmsnorm.py
+.\.venv\Scripts\python.exe -m app.model_inspector
+```
+
+The [inspector](../app/model_inspector.py#L95) reads the trained scales and epsilon from `self.model.model.layers[0].input_layernorm`. It passes the same embeddings through the custom function and Qwen2RMSNorm. Each value must satisfy `abs(actual - reference) <= 1e-6 + 1e-5 * abs(reference)`.
+
+**Observed CPU FP32 run.** For Hello, the mean square across 896 features was 0.00019429349. Adding 0.000001 and taking the square root gave 0.013974745. Both paths produced [0.0864, 0.0167, 0.0189, 0.0749, 0.0052] for the first five features. Maximum absolute error was zero over 3,584 single-prompt values and 7,168 padded-batch values. The inspector runs the two paths side by side and leaves Qwen unchanged.
+
+**Interview question — Can padding change another token's RMSNorm output?** Each denominator uses only one position's features. Padding positions get their own outputs. Attention will need the mask when combining positions.

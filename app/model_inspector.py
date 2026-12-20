@@ -1,5 +1,8 @@
 import torch
 from app.model_loader import ModelLoader
+from app.rmsnorm import rms_norm
+
+
 class ModelInspector:
     def __init__(self, loader):
         if not loader.is_loaded():
@@ -87,6 +90,32 @@ class ModelInspector:
         print("All embedding rows verified.")
         print("First five features per position:", embeddings[0, :, :5])
         return embeddings
+
+    @torch.inference_mode()
+    def inspect_rmsnorm(self, embeddings):
+        print("\n========== LAYER 0 INPUT RMSNORM ==========")
+        norm = self.model.model.layers[0].input_layernorm
+        weight = norm.weight
+        eps = norm.variance_epsilon
+        actual = rms_norm(embeddings, weight, eps)
+        reference = norm(embeddings)
+        first = embeddings[0, 0].float()
+        mean_square = first.square().mean()
+        print("Reference:", type(norm).__name__)
+        print("Weight shape:", weight.shape, "Epsilon:", eps)
+        print("First token mean square:", mean_square.item())
+        print("First token denominator:", torch.sqrt(mean_square + eps).item())
+        print("Input:", first[:5])
+        print("Learned scales:", weight[:5])
+        print("InferX:", actual[0, 0, :5])
+        print("Qwen:", reference[0, 0, :5])
+        print("Output shape:", actual.shape)
+        print("Maximum absolute error:", (actual - reference).abs().max().item())
+        torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-6)
+        print("RMSNorm verified across", actual.numel(), "values.")
+        return actual
+
+
 def main():
     loader = ModelLoader()
     success = loader.load_model()
@@ -96,8 +125,10 @@ def main():
     inspector.show_configuration()
     prompt = "Hello InferX!"
     inputs = inspector.inspect_tokenization(prompt)
-    inspector.inspect_embeddings(inputs)
+    embeddings = inspector.inspect_embeddings(inputs)
+    inspector.inspect_rmsnorm(embeddings)
     batch = inspector.inspect_batch([prompt, "Hello"])
-    inspector.inspect_embeddings(batch)
+    batch_embeddings = inspector.inspect_embeddings(batch)
+    inspector.inspect_rmsnorm(batch_embeddings)
 if __name__ == "__main__":
     main()
