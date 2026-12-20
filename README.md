@@ -2,13 +2,15 @@
 
 InferX is a learning project for building an LLM inference server with pretrained Qwen weights. The original planning conversations called it **TinyServe**. The engineering question is how to serve several users efficiently when model compute and memory are shared.
 
-**Phase 4 complete.** The bounded [RequestQueue](cpp/request_queue.h) and [ThreadPool](cpp/thread_pool.h) support concurrent submission, sleeping workers and graceful shutdown. [Results and commands](#phase-4-progress) · [Hinglish walkthrough](docs/walkthrough.md#8-phase-4-worker-pool). Phase 5 starts with attention.
+**Phase 5.2 complete.** The [inspector](app/model_inspector.py) decodes Qwen token IDs, batches two prompts and verifies every embedding against the learned weights. [Follow the CPU run](docs/walkthrough.md#10-phase-52-tokenization-and-tensors) or [review the architecture](docs/walkthrough.md#9-phase-51-inspecting-qwen).
+
+**Phase 4 complete.** The bounded [RequestQueue](cpp/request_queue.h) and [ThreadPool](cpp/thread_pool.h) support concurrent submission, sleeping workers and graceful shutdown. [Results and commands](#phase-4-progress) · [Worker pool walkthrough](docs/walkthrough.md#8-phase-4-worker-pool)
 
 **What works end to end today?** A valid request to `POST /generate` returns the prompt unchanged. The HTTP handler does not yet invoke the queue, engine or model. Text generation and concurrent inference remain open milestones.
 
 ## How to use this guide
 
-**[Open the detailed code walkthrough in Hinglish](docs/walkthrough.md)** to follow the current implementation in execution order. Open the source beside the guide in VS Code. Use Ctrl+G to jump to a line.
+**[Open the detailed code walkthrough](docs/walkthrough.md)** alongside the source in VS Code. Use Ctrl+G to jump to a line. Phase 5 notes are in English.
 
 | If you want to understand… | Start here |
 |---|---|

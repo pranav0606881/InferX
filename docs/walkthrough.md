@@ -1,5 +1,7 @@
 # InferX · Code walkthrough
 
+[Phase 5.2](#10-phase-52-tokenization-and-tensors) | **Phase 5.1** · [One-minute revision](#9-phase-51-inspecting-qwen) · [Configuration](#read-the-inspector) · [Transformer](#inside-one-decoder-layer) · [Memory](#count-the-parameters) · [Next token](#from-logits-to-text) · [Self-check](#quick-self-check)
+
 [Project status](../README.md) · [Run commands and measurements](../README.md#phase-4-experiment-log) · [Roadmap](../README.md#milestone-roadmap)
 
 **Sabse pehle ek distinction.** Day 3 tak humne model ko memory mein load kiya tha. Phase 4 mein hum alag programs se study kar rahe hain ki multiple tasks kaise schedule hote hain. Abhi benchmark chalane par Qwen load nahi hota. Isliye 33 ms mein prime counting complete hone ka matlab 33 ms mein AI response milna nahi hai.
@@ -510,3 +512,235 @@ dequeue empty par false deta hai. wait_dequeue unique_lock lekar closed ya work 
 Owner shutdown par queue close karta hai, notify_all idle workers ko jagata hai. Pending tasks drain hone ke baad workers exit hote hain. Owner join karta hai. Handler apne pool ko shutdown nahi kar sakta. Pool destroy karne se pehle submitters finish karo. Handler permanently block kare toh shutdown bhi wait karega.
 
 [Python comparison](../experiments/concurrency/compare.py) mein asyncio.gather waits overlap karta hai. ProcessPoolExecutor 16 ranges distribute karta hai. Windows worker import par main guard recursive process creation rokta hai. [Commands aur results](../README.md#phase-4-progress) mein measured times hain. Qwen integration future phase mein hogi.
+
+## 9. Phase 5.1 Inspecting Qwen
+
+**One-minute revision.** Follow one token. Its ID selects a row of 896 learned numbers. Each of 24 decoder layers updates those numbers using the preceding context. The LM head converts the final representation into 151,936 scores. A decoding rule selects the next ID. The tokenizer turns IDs back into text.
+
+| If you forget… | Remember | Review |
+|---|---|---|
+| 151,665 vs 151,936 | Tokenizer entries vs allocated model rows | [Vocabulary](#ids-embeddings-and-hidden-size) |
+| 896 vs 4,864 | Width between layers vs temporary width inside the MLP | [One layer](#inside-one-decoder-layer) |
+| 14 vs 2 | Query heads vs shared key/value heads, each 64 numbers wide | [Attention](#attention-in-four-steps) |
+| 32,768 | Configured sequence positions, including the prompt and generated continuation | [Context budget](#context-budget) |
+| 494,032,768 | Distinct learned scalar values, counting shared weights once | [Calculation](#count-the-parameters) |
+| Scores vs probabilities | Logits are raw scores. Softmax converts them into probabilities. | [Decoding](#from-logits-to-text) |
+
+### Read the inspector
+
+Run from the repository root in PowerShell with the project environment available.
+
+```powershell
+.\.venv\Scripts\python.exe -m app.model_inspector
+```
+
+The [loader](../app/model_loader.py) loads Qwen2.5-0.5B-Instruct and its tokenizer. The [inspector](../app/model_inspector.py) prints configuration and tokenizes a prompt. The forward-pass examples below are study notes.
+
+| Inspector lines | What to look for |
+|---|---|
+| 1-14 | Import PyTorch and the loader. Keep references to the loaded model and tokenizer. |
+| 15-33 | Print the architecture, vocabulary counts, widths, layers and heads. |
+| 34-62 | Inspect a single prompt and decode its IDs. |
+| 63-82 | Pad a batch and check both decoded prompts. |
+| 83-102 | Look up embeddings and compare them with the trained rows. |
+| 103-119 | Load Qwen once and run the inspections. |
+
+**Name and architecture.** Qwen2.5 identifies the model family, 0.5B rounds the number of learned values to half a billion, and Instruct indicates instruction tuning. The internal model type is `qwen2`. The class `Qwen2ForCausalLM` combines a decoder-only Transformer with a language modelling head. Causal means predictions at a position can use that position and earlier positions only.
+
+**Parameters vs configuration.** In the simple formula `y = wx + b`, the weight w scales the input and the bias b shifts the output. Training adjusts these learned values to reduce prediction error. Architecture settings such as the number of layers determine how many values the network needs. Inference uses the trained values. The [published Qwen configuration](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/config.json) describes the architecture. Our loader explicitly requests FP32 on CPU.
+
+### IDs, embeddings and hidden size
+
+An ID is a lookup index. Adjacent IDs need not mean similar things. A token can represent a word, part of a word, punctuation or a special marker.
+
+- `len(tokenizer)` counted 151,665 entries in our earlier run. `config.vocab_size` reserves 151,936 rows. The gap is 271. Padding can help matrix alignment, but the configuration alone does not establish why this size was chosen. Check the tokenizer before treating a row as a valid text token.
+- `embed_tokens` stores a learned matrix of shape [151936, 896]. Selecting row i gives the initial embedding of token ID i. A vector's meaning is distributed across its coordinates. There is no fixed dictionary assigning a human concept to each number.
+- `hidden_size` is 896. Every layer returns a vector of that width per position. The same ID starts with the same embedding, but its later hidden state can differ in “river bank” and “savings bank” because different earlier tokens are visible.
+
+A tensor is a multidimensional array. A scalar has no axes, a vector has one, and a matrix has two. Read [B, T, D] as batch size, token positions per sequence and features per token.
+
+### Inside one decoder layer
+
+A neural network composes learned transformations. A Transformer uses attention to exchange information between token positions. Qwen stacks 24 decoder blocks, indexed 0 through 23. Each receives the previous block's output and uses its own weights. Added depth enables successive refinements at the cost of more computation and memory. The choice of 24 is a design decision. No specific linguistic job is guaranteed for any one layer.
+
+Follow a single unpadded sequence of five tokens. These are illustrative shapes for a full forward pass without a previous cache.
+
+| Operation | Output shape | What changed? |
+|---|---|---|
+| Tokenizer | [1, 5] | Text became integer IDs |
+| Embedding lookup | [1, 5, 896] | Each ID selected one learned vector |
+| First RMSNorm | [1, 5, 896] | Scale normalized per token |
+| Attention | [1, 5, 896] | Information gathered from allowed positions |
+| First residual addition | [1, 5, 896] | Original input added to attention output |
+| Second RMSNorm | [1, 5, 896] | Updated state prepared for the MLP |
+| Gate and up projections | [1, 5, 4864] each | Two expanded representations computed |
+| SiLU gate × up | [1, 5, 4864] | Gate modulated each expanded feature |
+| Down projection and second residual | [1, 5, 896] | Update combined with the state entering the MLP sub-block |
+| After all 24 blocks and final RMSNorm | [1, 5, 896] | Contextual states ready for prediction |
+| LM head | [1, 5, 151936] | One vocabulary score vector per position |
+
+**RMSNorm** divides each token vector by `sqrt(mean(x²) + epsilon)`, then multiplies elementwise by a learned scale vector. For [3, 4] the denominator is approximately 3.536. Before learned scaling the result is about [0.849, 1.131]. Epsilon protects against division by zero.
+
+**Residuals** preserve a direct path for earlier information. With x as the block input, the two updates are:
+
+```text
+h = x + attention(input_norm(x))
+output = h + mlp(post_attention_norm(h))
+```
+
+**MLP** means multi-layer perceptron. Unlike attention, this feed-forward network processes each position independently with shared weights across positions. The two 896 → 4864 projections provide room to combine features nonlinearly. The down projection restores 896 features so the update fits the residual path and next block.
+
+```text
+SiLU(x) = x / (1 + exp(-x))
+SwiGLU feed-forward output = down_proj(SiLU(gate_proj(h_normalized)) × up_proj(h_normalized))
+```
+
+The multiplication is elementwise. A gate can suppress or amplify features. Without nonlinearities, a chain of linear layers with biases could collapse into one affine transformation.
+
+### Attention in four steps
+
+1. **Project.** A query describes what a position seeks. Keys supply matching features. Values carry the information to combine. Each head has 896 / 14 = 64 features. Query width is 14 × 64 = 896. Key and value widths are each 2 × 64 = 128. Grouped Query Attention shares each KV head among seven query heads, reducing KV storage sevenfold compared with 14 KV heads of the same width.
+2. **Encode positions.** Rotary Position Embeddings (RoPE) rotate pairs of query and key coordinates according to position. Their dot products can reflect relative token distances.
+3. **Score and mask.** Compute `QKᵀ / sqrt(64)` per head. Mask future positions before softmax. For five tokens the logical score shape is [1, 14, 5, 5]. Position 2 can see positions 0, 1 and 2. It cannot see 3 or 4.
+4. **Combine.** Softmax across permitted keys gives attention weights. Use them to compute a weighted sum of values. Concatenate the 14 head outputs and apply `o_proj`. Attention softmax distributes weight across token positions. Output softmax distributes probability across vocabulary entries.
+
+### Count the parameters
+
+In PyTorch a linear layer applies `Y = XWᵀ + b`. The weight shape is [output features, input features]. Bias is optional. A parameter tensor can contain millions of individual learned numbers.
+
+| Component | Calculation | Scalars |
+|---|---|---:|
+| One block's query and output | 2 × 896 × 896 + 896 query biases | 1,606,528 |
+| One block's key and value | 2 × (128 × 896 + 128) | 229,632 |
+| One block's gate, up and down | 3 × 896 × 4864 | 13,074,432 |
+| One block's two RMSNorm scales | 2 × 896 | 1,792 |
+| **One block** | Sum above | **14,912,384** |
+| All blocks | 24 × 14,912,384 | 357,897,216 |
+| Token embeddings | 151936 × 896 | 136,134,656 |
+| Final RMSNorm | 896 | 896 |
+| **Distinct total** | All blocks + embeddings + final norm | **494,032,768** |
+
+**Weight tying.** The embedding lookup reads one row. The LM head compares a hidden state against all rows of the same matrix. With `tie_word_embeddings=True`, the output head adds no separate matrix. Sharing saves about 519.3 MiB at FP32.
+
+**Memory.** 494,032,768 × 4 bytes = 1,976,131,072 bytes, about 1.84 GiB in FP32 or 0.92 GiB at two bytes per value. Runtime memory also includes activations, buffers and caches. CPU is the device. FP32 is the numerical format. The loader's `eval()` configures evaluation behavior. Gradient tracking is controlled separately.
+
+**Inspection reference.** These expressions can be used inside an inspector method later. They are not extra commands in the current script.
+
+| Expression | What it tells you |
+|---|---|
+| `print(self.model)` | Module hierarchy, including the backbone, decoder blocks and LM head |
+| `self.model.model.layers[0].named_parameters()` | Names and tensors in the first decoder block |
+| `p.shape`, `p.dtype`, `p.device` | Dimensions, numerical format and hardware for tensor p |
+| `sum(p.numel() for p in self.model.parameters())` | Number of distinct scalar parameters using PyTorch's default deduplication |
+| `sum(p.numel() * p.element_size() for p in self.model.parameters())` | Bytes occupied by those parameter values |
+
+### Context budget
+
+The configured context length is 32,768 token positions. The application supplies prior messages. Count the formatted input, including system instructions and special tokens, then allow space for the generated continuation.
+
+```text
+500 system + 10,000 history + 2,000 prompt + 100 formatting = 12,600 input tokens
+32,768 − 12,600 = 20,168 positions remaining
+```
+
+This is a theoretical budget. Output settings and memory can reduce usable capacity. Dense prefill has a logical T × T attention score grid per head. Doubling prompt length quadruples the grid size. Optimized kernels can avoid storing the full grid.
+
+### From logits to text
+
+The **language modelling head** projects 896 features to 151,936 raw scores called **logits**. A logit can be negative or greater than one. It expresses relative preference. For an unpadded prompt, the last position predicts the next token after the entire prompt.
+
+```text
+outputs.logits                  [1, 5, 151936]
+outputs.logits[:, -1, :]        [1, 151936]    all rows, last position, all scores
+argmax over the last axis       [1, 1]         when keepdim=True
+append ID to the prompt         [1, 6]
+```
+
+For right-padded batches, select each sequence's last real token. The final column might be padding.
+
+**Dry run.** Imagine four candidate tokens after “The capital of France is”. These are invented scores for arithmetic practice.
+
+| Candidate | Logit | Probability at temperature 1 |
+|---|---:|---:|
+| Paris | 3 | 64.39% |
+| London | 2 | 23.69% |
+| Berlin | 1 | 8.71% |
+| Tokyo | 0 | 3.21% |
+
+- **Greedy decoding** picks the largest score with `argmax`. Softmax preserves ordering, so this step can skip it.
+- **Sampling** draws from probabilities. Softmax computes `exp(score) / sum(exp(all scores))`. A lower-scoring token can still win.
+- **Temperature** divides logits by a positive T before softmax. Smaller T concentrates probability and larger T spreads it out. Handle zero separately with greedy selection to avoid division by zero.
+
+**Autoregressive generation.** Append the chosen ID and predict again until an end-of-sequence (EOS) token, a stop rule or a token limit is reached. The initial prompt pass is prefill. Subsequent steps are decode. A KV cache can reuse previous keys and values. These are upcoming implementation steps.
+
+### Quick self-check
+
+Try answering before expanding the key.
+
+1. Why can the same token have different representations in two sentences?
+2. Why do keys have 128 output features while queries have 896?
+3. Why does the MLP return to 896 features?
+4. Why is the LM head absent from the parameter total as a separate matrix?
+5. What is the difference between 32,768 and 151,936?
+6. Which axis does attention softmax use? Which axis does next-token softmax use?
+7. Does greedy decoding need probabilities?
+
+<details>
+<summary>Show answers</summary>
+
+1. Its initial embedding is fixed. Attention mixes in different preceding context.
+2. Two KV heads and fourteen query heads each use 64 features.
+3. Its update must fit the residual addition and the next layer.
+4. The input embedding and output head share weights.
+5. Sequence positions vs vocabulary rows.
+6. Available key positions vs candidate token IDs.
+7. No. The largest logit also has the highest softmax probability.
+
+</details>
+
+## 10. Phase 5.2 Tokenization and tensors
+
+Run `python -m app.model_inspector` from the project root with the virtual environment active. The inspector passes raw text to Qwen's tokenizer. The argument `return_tensors="pt"` requests PyTorch tensors.
+
+**Observed on CPU.** `Hello InferX!` produced IDs `[[9707, 62658, 55, 0]]` and mask `[[1, 1, 1, 1]]`. The ID tensor has shape [1, 4] and type torch.int64. Its four values occupy 4 × 8 = 32 bytes.
+
+**Indexing exercise.** Read `input_ids[0, 1]` as prompt zero, position one. It selects 62658, which decodes to `" Infer"` including the space. Selecting the whole row with `input_ids[0]` leaves shape [4].
+
+**Interview question — Can we identify padding by checking for ID zero?** Here zero represents the exclamation mark. Its mask entry is 1 because it belongs to the prompt.
+
+### Follow the inspector in execution order
+
+Run from the InferX root in PowerShell.
+
+```powershell
+.\.venv\Scripts\python.exe -m app.model_inspector
+```
+
+1. **Read the IDs.** `ndim` counts axes. `shape[0]` counts prompts and `shape[1]` counts positions per prompt. The loop visits positions 0 through 3. `input_ids[0, position]` selects a scalar tensor. `.item()` extracts its Python integer.
+2. **Recover the text.** `decode([token_id])` shows one piece. `repr` makes the leading space in ' Infer' visible. The four pieces are 'Hello', ' Infer', 'X' and '!'. Decode the entire row to reconstruct text reliably because a character can span several tokens.
+3. **Look up embeddings.** `@torch.inference_mode()` disables gradient tracking during inspection. `get_input_embeddings()` returns Qwen's trained lookup layer. `.to(layer.weight.device)` puts IDs on the same device as its weights. Calling `layer(input_ids)` selects one vector of 896 learned numbers per position. For example, `embeddings[0, 1]` equals weight row 62658. `torch.equal` verified every value against direct indexing. The extra comparison tensor is for inspection only.
+4. **Read the preview.** In `embeddings[0, :, :5]`, 0 selects the first prompt, the middle colon keeps all positions and the last slice keeps features 0 through 4.
+5. **Batch two prompts.** `padding=True` extends the shorter sequence to the longest. The local tokenizer padded on the right with ID 151643. The observed CPU tensors were
+
+```text
+                 IDs                             Mask
+Hello InferX!    [9707,  62658,     55,      0]   [1, 1, 1, 1]
+Hello            [9707, 151643, 151643, 151643]   [1, 0, 0, 0]
+```
+
+`mask.sum(dim=1)` adds across positions to give lengths [4, 1]. `mask[row] == 1` selects real IDs before decoding. Both rows recovered their original prompts. This padding mask identifies valid positions. The causal mask separately prevents attention to future positions.
+
+### Memory dry run
+
+The embedding layer looks up every ID including padding. The mask does not remove rows from this tensor.
+
+| Observed FP32 output | Calculation | Value storage |
+|---|---|---|
+| Single [1, 4, 896] | 1 x 4 x 896 x 4 bytes | 14,336 bytes |
+| Batch [2, 4, 896] | 2 x 4 x 896 x 4 bytes | 28,672 bytes |
+
+Three of eight positions are padding, or 37.5%. Those vectors occupy 10,752 bytes. These figures exclude model weights and temporary tensors.
+
+**Interview question.** Where is the last real token of the second prompt? With right padding it is at index 0. Index -1 selects padding. This matters when choosing which position predicts the next token.
+
+The inspection stops at input embeddings. The decoder layers and next-token prediction are still ahead.
