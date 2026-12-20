@@ -1,6 +1,7 @@
 import torch
 from app.model_loader import ModelLoader
 from app.rmsnorm import rms_norm
+from app.qkv import project_qkv, split_heads
 
 
 class ModelInspector:
@@ -115,6 +116,36 @@ class ModelInspector:
         print("RMSNorm verified across", actual.numel(), "values.")
         return actual
 
+    @torch.inference_mode()
+    def inspect_qkv(self, normalized):
+        print("\n========== LAYER 0 QKV BEFORE RoPE ==========")
+        attention = self.model.model.layers[0].self_attn
+        query, key, value = project_qkv(normalized, attention)
+        query_heads = self.config.num_attention_heads
+        kv_heads = self.config.num_key_value_heads
+        projections = [
+            ("Q", query, attention.q_proj, query_heads),
+            ("K", key, attention.k_proj, kv_heads),
+            ("V", value, attention.v_proj, kv_heads),
+        ]
+        results = []
+        batch, tokens, _ = normalized.shape
+        for name, actual, layer, count in projections:
+            reference = layer(normalized)
+            heads = split_heads(actual, count)
+            expected = reference.view(batch, tokens, -1, attention.head_dim).transpose(1, 2)
+            error = (actual - reference).abs().max().item()
+            print(name, "weight", layer.weight.shape, "bias", layer.bias.shape)
+            print("Projected:", actual.shape, "Heads:", heads.shape)
+            print("InferX:", actual[0, 0, :5])
+            print("Qwen:", reference[0, 0, :5])
+            print("Maximum absolute error:", error)
+            torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(heads, expected, rtol=1e-5, atol=1e-6)
+            results.append(heads)
+        print("All three projections and head layouts verified.")
+        return tuple(results)
+
 
 def main():
     loader = ModelLoader()
@@ -126,9 +157,11 @@ def main():
     prompt = "Hello InferX!"
     inputs = inspector.inspect_tokenization(prompt)
     embeddings = inspector.inspect_embeddings(inputs)
-    inspector.inspect_rmsnorm(embeddings)
+    normalized = inspector.inspect_rmsnorm(embeddings)
+    inspector.inspect_qkv(normalized)
     batch = inspector.inspect_batch([prompt, "Hello"])
     batch_embeddings = inspector.inspect_embeddings(batch)
-    inspector.inspect_rmsnorm(batch_embeddings)
+    batch_normalized = inspector.inspect_rmsnorm(batch_embeddings)
+    inspector.inspect_qkv(batch_normalized)
 if __name__ == "__main__":
     main()

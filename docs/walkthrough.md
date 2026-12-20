@@ -1,5 +1,7 @@
 # InferX · Code walkthrough
 
+[Phase 5.4 QKV](#12-phase-54-qkv-projections) · [Phase 5.3 RMSNorm](#11-phase-53-rmsnorm)
+
 [Phase 5.2](#10-phase-52-tokenization-and-tensors) | **Phase 5.1** · [One-minute revision](#9-phase-51-inspecting-qwen) · [Configuration](#read-the-inspector) · [Transformer](#inside-one-decoder-layer) · [Memory](#count-the-parameters) · [Next token](#from-logits-to-text) · [Self-check](#quick-self-check)
 
 [Project status](../README.md) · [Run commands and measurements](../README.md#phase-4-experiment-log) · [Roadmap](../README.md#milestone-roadmap)
@@ -538,13 +540,14 @@ The [loader](../app/model_loader.py) loads Qwen2.5-0.5B-Instruct and its tokeniz
 
 | Inspector lines | What to look for |
 |---|---|
-| 1-13 | Import dependencies and keep references to the loaded model and tokenizer. |
-| 14-30 | Print the architecture, vocabulary counts, widths, layers and heads. |
-| 31-56 | Inspect a single prompt and decode its IDs. |
-| 57-75 | Pad a batch and check both decoded prompts. |
-| 76-93 | Look up embeddings and compare them with the trained rows. |
-| 94-119 | Compare InferX RMSNorm with Qwen's layer 0 input normalization. |
-| 120-137 | Load Qwen once and run the inspections. |
+| 1-14 | Import dependencies and keep references to the loaded model and tokenizer. |
+| 15-31 | Print the architecture, vocabulary counts, widths, layers and heads. |
+| 32-57 | Inspect a single prompt and decode its IDs. |
+| 58-76 | Pad a batch and check both decoded prompts. |
+| 77-94 | Look up embeddings and compare them with the trained rows. |
+| 95-118 | Compare InferX RMSNorm with Qwen's layer 0 input normalization. |
+| 119-149 | Compute layer 0 projections and verify the head layout. |
+| 150-167 | Load Qwen once and run the inspections. |
 
 **Name and architecture.** Qwen2.5 identifies the model family, 0.5B rounds the number of learned values to half a billion, and Instruct indicates instruction tuning. The internal model type is `qwen2`. The class `Qwen2ForCausalLM` combines a decoder-only Transformer with a language modelling head. Causal means predictions at a position can use that position and earlier positions only.
 
@@ -769,3 +772,66 @@ The [inspector](../app/model_inspector.py#L95) reads the trained scales and epsi
 **Observed CPU FP32 run.** For Hello, the mean square across 896 features was 0.00019429349. Adding 0.000001 and taking the square root gave 0.013974745. Both paths produced [0.0864, 0.0167, 0.0189, 0.0749, 0.0052] for the first five features. Maximum absolute error was zero over 3,584 single-prompt values and 7,168 padded-batch values. The inspector runs the two paths side by side and leaves Qwen unchanged.
 
 **Interview question — Can padding change another token's RMSNorm output?** Each denominator uses only one position's features. Padding positions get their own outputs. Attention will need the mask when combining positions.
+
+## 12. Phase 5.4 QKV projections
+
+After RMSNorm each token has 896 features. A query describes what to look for, a key provides matching features and a value carries the information that attention can combine. Each projection processes one position at a time using the same weights at every position.
+
+### Dry run
+
+The [unit test](../tests/test_qkv.py) uses a two-feature input [2, 3]. Each output is a dot product plus a bias.
+
+| Feature | Weight row | Calculation | Result |
+|---|---|---|---:|
+| Q0 | [4, -1] | 2×4 + 3×(-1) + 0.5 | 5.5 |
+| Q1 | [1, 2] | 2×1 + 3×2 - 1 | 7 |
+| K0 | [1, -2] | 2×1 + 3×(-2) + 1 | -3 |
+| V0 | [2, 1] | 2×2 + 3×1 + 0.5 | 7.5 |
+
+### Follow [qkv.py](../app/qkv.py)
+
+1. PyTorch stores one row per output feature. In `x @ layer.weight.T`, the transpose turns those rows into columns so matrix multiplication sums over the 896 input features.
+2. Adding `layer.bias` applies one learned offset per output feature at every batch and token position.
+3. `project_qkv` applies this calculation three times to the same normalized tensor with different weights.
+4. `split_heads` checks that the width divides evenly. Reshape [B,T,width] to [B,T,heads,64], then swap axes 1 and 2 to get [B,heads,T,64]. Head 1 receives features 64 through 127 at every position.
+
+**Interview question — Why are keys narrower?** Qwen uses grouped query attention. Each group of seven query heads shares one key head and one value head. All heads have width 64, so each query and its assigned key can still form a dot product.
+
+### Verification
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m app.model_inspector
+```
+
+The [inspector](../app/model_inspector.py#L120) compares against the loaded layer 0 projection modules and reproduces Qwen's view and transpose for the reference layout. The single prompt was Hello InferX! and the padded batch added Hello. Observed maximum absolute errors on CPU in FP32 were
+
+| Projection | Weight shape | Head layout | Single | Batch |
+|---|---|---|---:|---:|
+| Q | [896,896] | [B,14,4,64] | 7.63e-6 | 7.63e-6 |
+| K | [128,896] | [B,2,4,64] | 7.63e-6 | 1.53e-5 |
+| V | [128,896] | [B,2,4,64] | 1.49e-8 | 1.49e-8 |
+
+Both layouts passed the elementwise check `absolute error <= 1e-6 + 1e-5 × abs(reference)`. All 24 Python tests passed. The comparison stops before rotary position encoding and attention scores.
+
+## 13. Phase 5.5 through 5.9
+
+[Implementation](../app/transformer.py) · [Reference comparison](../app/verify_transformer.py) · [Tests](../tests/test_transformer.py)
+
+| Phase | Completed |
+|---|---|
+| 5.5 | Rotary position embeddings |
+| 5.6 | Grouped causal attention and padding masks |
+| 5.7 | Output projection, residuals, post-attention RMSNorm and SwiGLU |
+| 5.8 | All 24 blocks, final normalization, LM head and last valid position |
+| 5.9 | Uncached greedy decoding and reference verification |
+
+From PowerShell with Qwen cached locally, run
+
+```powershell
+$env:HF_HUB_OFFLINE='1'
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m app.verify_transformer
+```
+
+CPU FP32 run — 32 tests passed. Maximum absolute logit errors at valid positions were 4.66e-5 for one prompt and 3.46e-5 for a padded pair. For `The capital of France is`, both paths generated [12095, 13, 1084, 374] with sampling disabled and repetition penalty 1.0. The HTTP endpoint remains separate.

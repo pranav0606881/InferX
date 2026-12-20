@@ -2,6 +2,10 @@
 
 InferX is a learning project for building an LLM inference server with pretrained Qwen weights. The original planning conversations called it **TinyServe**. The engineering question is how to serve several users efficiently when model compute and memory are shared.
 
+**Phase 5 complete.** [InferX's decoder](app/transformer.py) runs all 24 layers with Qwen's pretrained weights. [Run the offline comparison](docs/walkthrough.md#13-phase-55-through-59) for logits and uncached greedy decoding.
+
+**Phase 5.4 complete — Query, key and value projections.** [InferX QKV](app/qkv.py) uses layer 0's trained weights and biases. All three projections and head layouts matched Qwen within FP32 tolerance on a single prompt and a padded batch. [Math, measurements and commands](docs/walkthrough.md#12-phase-54-qkv-projections)
+
 **Phase 5.3 — RMSNorm.** [InferX RMSNorm](app/rmsnorm.py) matched Qwen's first input normalization on a single prompt and a padded batch. Maximum absolute error was zero on CPU in FP32. [Dry run and verification](docs/walkthrough.md#11-phase-53-rmsnorm)
 
 **Phase 5.2 complete.** The [inspector](app/model_inspector.py) decodes Qwen token IDs, batches two prompts and verifies every embedding against the learned weights. [Follow the CPU run](docs/walkthrough.md#10-phase-52-tokenization-and-tensors) or [review the architecture](docs/walkthrough.md#9-phase-51-inspecting-qwen).
