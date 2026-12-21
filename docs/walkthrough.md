@@ -936,3 +936,36 @@ Follow [generate_ids and cached_logits](../app/transformer.py) with `use_cache=T
 This short workload includes the benefit of projecting only the last position. Longer prompts and concurrent requests remain unmeasured.
 
 **Interview question — Why skip old queries?** Causal masking keeps earlier representations unchanged. The newest output needs only its own query against all keys and values. Attention still reads a growing history, so its per-step work grows linearly with sequence length.
+
+## 17. Phase 9 paged KV cache
+
+Run from the repository root with the local model and LLVM toolchain.
+
+```powershell
+$env:HF_HUB_OFFLINE='1'
+.\.venv\Scripts\python.exe -m app.run_generation --paged --block-size 2
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m app.verify_transformer
+.\.venv\Scripts\python.exe -m experiments.benchmark_generation
+.\build\llvm-mingw-20240619-ucrt-x86_64\bin\clang++.exe -std=c++14 -Wall -Wextra -static tests/test_block_allocator.cpp -o build/test_block_allocator.exe
+.\build\test_block_allocator.exe
+```
+
+Follow [generate_ids](../app/transformer.py) with use_cache=PagedPool(model, blocks=4, block_size=2). Keep the pool alive between calls. A single owner may interleave requests, each with its own table. The [C++ allocator](../cpp/block_allocator.h) models the policy independently. Python manages the actual tensors until the binding phase.
+
+1. Prefill the five tokens of “The capital of France is”. Allocate ceil(5/2) = 3 blocks. With table [0,1,2], write slots 0 through 4. One slot is unused.
+2. Feed Paris at logical position 5. divmod(5,2) gives block 2 and offset 1. Slot 2 × 2 + 1 = 5 fits. The next input at position 6 needs block 3. Rotary positions always use the logical length.
+3. [PagedCache](../app/paged_cache.py) stores [layers, K/V, physical slots, KV heads, width]. Each layer writes rotated keys and values that have not been rotated. Decode gathers only valid slots in sequence order into [1,2,length,64] per tensor. Prefill uses its projections directly. Commit length once after all layers succeed.
+4. On EOS, limit or exception, return all blocks in finally. A later request overwrites slots before reading them. This reuses capacity without sharing prefixes. Exhaustion raises MemoryError before taking any extra blocks. The CLI defaults to 64 × 16 slots in paged mode, or 24 MiB FP32 for this model. Returning blocks keeps that allocation alive.
+
+**Verification.** 64 Python tests and the standalone C++ test passed. [Fragmentation tests](../tests/test_cache.py) cover disjoint owners, exhaustion, stale slots and cleanup. Four real Qwen steps had zero maximum absolute logit difference versus Phase 8. Greedy and seed-7 sampling matched [12095, 13, 1084, 374].
+
+**CPU timing.** Five rotating trials after warm-up, 16 threads, five prompt tokens and eight identical generated IDs. The benchmark preallocates 64 blocks of four tokens outside timing. Medians in ms follow. Other verification work overlapped the benchmark process and timings varied substantially.
+
+| Mode | First token | Subsequent token | Total |
+|---|---:|---:|---:|
+| Uncached | 205.068 | 229.715 | 1839.917 |
+| Phase 8 | 151.016 | 117.675 | 1020.399 |
+| Paged | 229.319 | 137.854 | 1204.112 |
+
+**Interview question.** Why can paging be slower? Persistent KV writes touch only new positions, but index_select still copies the history for dense attention. A kernel reading blocks directly could avoid the gather. Long-context and concurrent serving performance remain unmeasured.

@@ -1,5 +1,7 @@
 # InferX
 
+**Phase 9 complete.** Run `.\.venv\Scripts\python.exe -m app.run_generation --paged --blocks 64 --block-size 16` for paged KV storage. Phase 8 remains the default. See the [walkthrough](docs/walkthrough.md#17-phase-9-paged-kv-cache), [PyTorch pool](app/paged_cache.py) and [standalone C++ allocator](cpp/block_allocator.h).
+
 **Phase 8 complete.** The offline CLI caches keys and values across decode steps. Add `--no-cache` for the baseline. Python callers opt in with `use_cache=True`. All 60 tests passed. Median decode time fell from 366.27 to 143.26 ms per token on the five-token CPU example. [Cache walkthrough and verification](docs/walkthrough.md#16-phase-8-kv-cache)
 
 **Phase 7 complete.** Offline generation supports temperature, top-k, top-p and seeded multinomial draws. Greedy remains the default. [Sampling walkthrough](docs/walkthrough.md#15-phase-7-sampling) · [Implementation](app/sampling.py)
@@ -222,7 +224,8 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 5–6 | Transformer and uncached greedy generation | Offline text, reference comparison and stopping tests passed |
 | 7 | Sampling | Temperature, top-k and top-p verified |
 | 8 | KV cache | Cached logits, greedy and seeded IDs verified and CPU latency measured |
-| 9–10 | Paged allocation and prefix reuse | Test block reuse and reclamation |
+| 9 | Paged allocation | Block reclamation, reuse and Phase 8 parity verified |
+| 10 | Prefix reuse | Test shared ownership and release |
 | 11–12 | Scheduling and continuous batching | Admit and retire requests during decoding, measure fairness and throughput |
 | 13 | Python and C++ integration | Benchmark a candidate hot path including binding overhead before adopting it |
 | 14–15 | API compatibility, streaming, cancellation and backpressure | Test concurrent clients, overload behavior, disconnects and resource cleanup |

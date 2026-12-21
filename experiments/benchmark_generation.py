@@ -5,6 +5,7 @@ from time import perf_counter
 
 import torch
 
+from app.paged_cache import PagedPool
 from app.generation import stop_ids
 from app.model_loader import ModelLoader
 from app.transformer import greedy_ids
@@ -31,14 +32,19 @@ def benchmark(model, tokenizer, prompt, max_new_tokens):
     if not expected:
         return
 
-    if greedy_ids(*args, use_cache=True) != expected:
-        raise AssertionError("Cached warm-up differed from uncached IDs")
-    runs = {False: [], True: []}
+    pool = PagedPool(model, 64, 4)
+    modes = {"uncached": False, "dense": True, "paged": pool}
+    runs = {name: [] for name in modes}
+    for mode in (True, pool):
+        if greedy_ids(*args, use_cache=mode) != expected:
+            raise AssertionError("Cached warm-up differed from uncached IDs")
+    names = list(modes)
     for trial in range(5):
-        for cached in (bool(trial % 2), not bool(trial % 2)):
-            runs[cached].append(time_generation(args, expected, cached))
-    for cached, samples in runs.items():
-        print("Cached:", cached)
+        for name in names:
+            runs[name].append(time_generation(args, expected, modes[name]))
+        names = names[1:] + names[:1]
+    for name, samples in runs.items():
+        print("Mode:", name)
         for name in samples[0]:
             values = [run[name] for run in samples]
             print(name, [round(value, 3) for value in values], "median", round(median(values), 3))

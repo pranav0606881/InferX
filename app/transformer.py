@@ -1,6 +1,9 @@
 """Dense inference with optional per-request KV caching."""
 
 import math
+from contextlib import nullcontext
+
+from app.paged_cache import PagedCache, PagedPool
 
 import torch
 
@@ -44,7 +47,7 @@ def normalize(x, norm):
     return rms_norm(x, norm.weight, norm.variance_epsilon)
 
 
-def decoder_block(x, layer, tables, allowed, past=None):
+def decoder_block(x, layer, tables, allowed, past=None, *, pages=None, layer_index=None, slots=None):
     attention = layer.self_attn
     config = attention.config
     normalized = normalize(x, layer.input_layernorm)
@@ -52,7 +55,9 @@ def decoder_block(x, layer, tables, allowed, past=None):
     q = rotate(split_heads(q, config.num_attention_heads), *tables)
     k = rotate(split_heads(k, config.num_key_value_heads), *tables)
     v = split_heads(v, config.num_key_value_heads)
-    if past is not None:
+    if pages is not None:
+        k, v = pages.write_layer(layer_index, slots, k, v)
+    elif past is not None:
         k = torch.cat((past[0], k), dim=2)
         v = torch.cat((past[1], v), dim=2)
     context = grouped_attention(q, k, v, allowed)
@@ -89,13 +94,18 @@ def forward_logits(model, input_ids, attention_mask):
 
 @torch.inference_mode()
 def cached_logits(model, input_ids, cache=None):
-    """Prefill one unpadded prompt or append one token. Return last logits and layer pairs."""
+    """Prefill one unpadded prompt or append one token. Return last logits and updated cache."""
     if input_ids.ndim != 2 or input_ids.shape[0] != 1 or not input_ids.shape[1]:
         raise ValueError("Expected one nonempty prompt")
     backbone, config = model.model, model.config
     length = input_ids.shape[1]
     start = 0
-    if cache is not None:
+    pages = cache if isinstance(cache, PagedCache) else None
+    if pages is not None:
+        start = pages.length
+        if pages.pool.model is not model or (start and length != 1):
+            raise ValueError("Expected matching model and single-token decode")
+    elif cache is not None:
         if length != 1 or len(cache) != len(backbone.layers):
             raise ValueError("Decode requires one token and one KV pair per layer")
         start = cache[0][0].shape[2]
@@ -107,16 +117,25 @@ def cached_logits(model, input_ids, cache=None):
     width = config.hidden_size // config.num_attention_heads
     tables = rotary_tables(positions, width, config.rope_parameters["rope_theta"], x.dtype)
     # The newest query can attend to every cached key and itself.
-    if cache is None:
+    if start == 0:
         allowed = causal_mask(torch.ones_like(input_ids))
     else:
         allowed = torch.ones(1, 1, 1, start + 1, dtype=torch.bool, device=x.device)
     updated = []
+    slots = pages.reserve(start + length) if pages is not None else None
     for index, layer in enumerate(backbone.layers):
-        past = None if cache is None else cache[index]
-        x, pair = decoder_block(x, layer, tables, allowed, past)
-        updated.append(pair)
-    return project(normalize(x[:, -1:], backbone.norm), model.lm_head), updated
+        if pages is not None:
+            x, _ = decoder_block(x, layer, tables, allowed, pages=pages,
+                                 layer_index=index, slots=slots)
+        else:
+            past = None if cache is None else cache[index]
+            x, pair = decoder_block(x, layer, tables, allowed, past)
+            updated.append(pair)
+    logits = project(normalize(x[:, -1:], backbone.norm), model.lm_head)
+    if pages is not None:
+        pages.length = start + length
+        return logits, pages
+    return logits, updated
 
 
 def last_logits(logits, mask):
@@ -135,27 +154,28 @@ def greedy_ids(model, input_ids, attention_mask, max_new_tokens, eos_ids, *, on_
 @torch.inference_mode()
 def generate_ids(model, input_ids, attention_mask, max_new_tokens, eos_ids, *,
                  sampling=None, generator=None, on_token=None, use_cache=False):
-    """Return generated IDs only. Cache lifetime is one generation request."""
+    """Return generated IDs only. use_cache accepts False, True or a reusable PagedPool."""
     if input_ids.shape[0] != 1 or max_new_tokens < 0:
         raise ValueError("Expected one prompt and a nonnegative generation limit")
     ids = input_ids[attention_mask.bool()].reshape(1, -1)
     prompt_length = ids.shape[1]
-    cache = None
     generated = []
-    for _ in range(max_new_tokens):
-        if prompt_length + len(generated) >= model.config.max_position_embeddings:
-            break
-        if use_cache:
-            logits, cache = cached_logits(model, ids, cache)
-        else:
-            logits = forward_logits(model, ids, torch.ones_like(ids))
-        token = select_token(logits[0, -1], sampling, generator)
-        if on_token is not None:
-            on_token(token)
-        del logits
-        generated.append(token)
-        if token in eos_ids:
-            break
-        next_id = ids.new_tensor([[token]])
-        ids = next_id if use_cache else torch.cat([ids, next_id], dim=1)
+    scope = use_cache.request() if isinstance(use_cache, PagedPool) else nullcontext()
+    with scope as cache:
+        for _ in range(max_new_tokens):
+            if prompt_length + len(generated) >= model.config.max_position_embeddings:
+                break
+            if use_cache:
+                logits, cache = cached_logits(model, ids, cache)
+            else:
+                logits = forward_logits(model, ids, torch.ones_like(ids))
+            token = select_token(logits[0, -1], sampling, generator)
+            if on_token is not None:
+                on_token(token)
+            del logits
+            generated.append(token)
+            if token in eos_ids:
+                break
+            next_id = ids.new_tensor([[token]])
+            ids = next_id if use_cache else torch.cat([ids, next_id], dim=1)
     return generated

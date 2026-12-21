@@ -62,3 +62,56 @@ def test_cached_inputs_eos_and_callback(monkeypatch):
     assert tx.greedy_ids(*args, 5, [2], use_cache=True, on_token=emitted.append) == [1, 2]
     assert emitted == [1, 2]
     assert seen == [([[3, 4]], None), ([[1]], "past")]
+
+
+def test_fragmented_pages_and_exhaustion(model):
+    pool = tx.PagedPool(model, 3, 2)
+    ids = torch.tensor([[3, 4, 5]])
+    with pool.request() as a, pool.request() as b:
+        tx.cached_logits(model, ids[:, :2], a)
+        tx.cached_logits(model, ids[:, 1:], b)
+        with pytest.raises(MemoryError):
+            a.reserve(5)
+        assert pool.available == 1 and a.length == 2
+        actual, _ = tx.cached_logits(model, ids[:, -1:], a)
+        assert a._blocks == [0, 2]
+        torch.testing.assert_close(actual, tx.cached_logits(model, ids)[0])
+        with pytest.raises(MemoryError):
+            tx.cached_logits(model, ids[:, :1], b)
+        assert pool.available == 0
+    assert pool.available == 3
+    with pytest.raises(ValueError):
+        tx.cached_logits(model, ids[:, :1], a)
+
+
+@pytest.mark.parametrize("sampling", [None, Sampling(0.8, 10, 0.9)])
+def test_paged_reuse(model, sampling):
+    pool = tx.PagedPool(model, 4, 2)
+    pool.storage.fill_(float("nan"))
+    ids = torch.tensor([[0, 3, 4, 0]])
+
+    def run(mode, stops):
+        return tx.generate_ids(model, ids, ids.ne(0), 10, stops, sampling=sampling,
+                               generator=torch.Generator().manual_seed(7), use_cache=mode)
+
+    expected = run(True, [])
+    assert run(pool, []) == expected
+    assert run(pool, expected[:1]) == expected[:1]
+    assert run(pool, []) == expected
+    assert pool.available == 4
+
+
+def test_paged_cleanup(model):
+    pool = tx.PagedPool(model, 1, 2)
+    ids = torch.tensor([[3, 4]])
+    args = model, ids, ids.ne(0), 3, []
+
+    def cancel(token):
+        raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        tx.generate_ids(*args, use_cache=pool, on_token=cancel)
+    assert pool.available == 1
+    with pytest.raises(MemoryError):
+        tx.generate_ids(*args, use_cache=pool)
+    assert pool.available == 1

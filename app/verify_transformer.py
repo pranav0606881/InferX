@@ -6,6 +6,7 @@ from transformers import TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWa
 from app.sampling import Sampling, probabilities
 
 from app.model_loader import ModelLoader
+from app.paged_cache import PagedPool
 from app.transformer import cached_logits, forward_logits, generate_ids, greedy_ids, last_logits, rotary_tables
 
 
@@ -25,12 +26,24 @@ def verify_cache(model, batch, stops, generated):
     args = (model, batch.input_ids, batch.attention_mask, 4, stops)
     if greedy_ids(*args, use_cache=True) != generated:
         raise AssertionError("Cached greedy IDs differ")
+    pool = PagedPool(model, 4, 2)
+    if greedy_ids(*args, use_cache=pool) != generated:
+        raise AssertionError("Paged greedy IDs differ")
+    dense = None
+    ids = batch.input_ids
+    with pool.request() as pages:
+        for token in generated:
+            reference, dense = cached_logits(model, ids, dense)
+            actual, _ = cached_logits(model, ids, pages)
+            torch.testing.assert_close(actual, reference)
+            print("Paged vs dense max error", (actual - reference).abs().max().item())
+            ids = ids.new_tensor([[token]])
     draws = []
-    for cached in (False, True):
+    for cached in (False, True, pool):
         rng = torch.Generator(device=model.device).manual_seed(7)
         draws.append(generate_ids(*args, sampling=Sampling(0.8, 40, 0.9),
                                   generator=rng, use_cache=cached))
-    if draws[0] != draws[1]:
+    if not draws[0] == draws[1] == draws[2]:
         raise AssertionError(f"Seeded IDs differ: {draws}")
     print("Verified seeded IDs", draws[0])
 

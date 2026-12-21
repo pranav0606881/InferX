@@ -2,6 +2,7 @@ import argparse
 
 import torch
 
+from app.paged_cache import PagedPool
 from app.generation import generate_text
 from app.sampling import Sampling
 from app.model_loader import ModelLoader
@@ -9,7 +10,11 @@ from app.model_loader import ModelLoader
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--no-cache", action="store_true", help="Recompute the entire prefix")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--paged", action="store_true", help="Use fixed-size KV blocks")
+    parser.add_argument("--blocks", type=int, default=64)
+    parser.add_argument("--block-size", type=int, default=16)
+    modes.add_argument("--no-cache", action="store_true", help="Recompute the entire prefix")
     parser.add_argument("--temperature", type=float, default=0.0, help="0 selects greedy decoding")
     parser.add_argument("--top-k", type=int, default=0)
     parser.add_argument("--top-p", type=float, default=1.0)
@@ -26,8 +31,9 @@ def main():
     generator = None
     if args.seed is not None:
         generator = torch.Generator(device=loader.model.device).manual_seed(args.seed)
+    cache = PagedPool(loader.model, args.blocks, args.block_size) if args.paged else not args.no_cache
     output = generate_text(loader.model, loader.tokenizer, prompt, args.max_new_tokens,
-                           sampling=sampling, generator=generator, use_cache=not args.no_cache)
+                           sampling=sampling, generator=generator, use_cache=cache)
     print("Prompt:", prompt)
     print("Generated:", repr(output))
     print("Complete:", prompt + output)
