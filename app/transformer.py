@@ -91,7 +91,7 @@ def last_logits(logits, mask):
 
 
 @torch.inference_mode()
-def greedy_ids(model, input_ids, attention_mask, max_new_tokens, eos_ids):
+def greedy_ids(model, input_ids, attention_mask, max_new_tokens, eos_ids, *, on_token=None):
     """Return generated IDs only for one prompt, recomputing the prefix each step."""
     if input_ids.shape[0] != 1 or max_new_tokens < 0:
         raise ValueError("Expected one prompt and a nonnegative generation limit")
@@ -102,6 +102,8 @@ def greedy_ids(model, input_ids, attention_mask, max_new_tokens, eos_ids):
             break
         logits = forward_logits(model, ids, torch.ones_like(ids))
         token = logits[0, -1].argmax().item()
+        if on_token is not None:
+            on_token(token)
         del logits
         generated.append(token)
         if token in eos_ids:

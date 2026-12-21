@@ -835,3 +835,51 @@ $env:HF_HUB_OFFLINE='1'
 ```
 
 CPU FP32 run — 32 tests passed. Maximum absolute logit errors at valid positions were 4.66e-5 for one prompt and 3.46e-5 for a padded pair. For `The capital of France is`, both paths generated [12095, 13, 1084, 374] with sampling disabled and repetition penalty 1.0. The HTTP endpoint remains separate.
+
+## 14. Phase 6 uncached generation
+
+Run from the repository root with Qwen cached locally.
+
+```powershell
+$env:HF_HUB_OFFLINE='1'
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m app.run_generation
+.\.venv\Scripts\python.exe -m app.verify_transformer
+.\.venv\Scripts\python.exe -m experiments.benchmark_generation
+```
+
+### Follow one prompt
+
+1. [The example](../app/run_generation.py) loads Qwen once. [generate_text](../app/generation.py) validates the prompt and limit, tokenizes the raw text and moves both tensors to the model device. It accepts one EOS ID, several IDs or no configured EOS.
+2. [greedy_ids](../app/transformer.py) removes padding. Prefill sends `[785, 6722, 315, 9625, 374]` through all 24 layers. The logits have shape `[1, 5, 151936]`. Position 4 sees the whole prompt. Its highest score selects ID 12095 (`" Paris"`). Softmax preserves score ordering, so argmax can use the raw logits.
+3. Append 12095 along the token dimension. The first decode pass recomputes all six positions. Position 5 selects ID 13 (`"."`). Passing only 12095 would discard the previous attention context because this decoder has no KV cache.
+4. The next two IDs are 1084 and 374. The wrapper decodes only the generated IDs, preserving the leading space in `" Paris. It is"`. An EOS ID ends the loop and remains in the ID list. Decoding hides special tokens. The loop also stops at the requested token count or before a pass at the configured context limit.
+
+**Interview question — How much work repeats?** For P prompt tokens and N outputs, each layer processes NP + N(N−1)/2 positions. Four outputs here cost 5 + 6 + 7 + 8 = 26 positions per layer. This counts positions, not attention operations or elapsed time.
+
+### Verification and timing
+
+All 39 Python tests passed. [New tests](../tests/test_generation.py) cover validation, EOS configuration, text decoding, the exact inputs on successive passes, token callbacks and timing arithmetic. The independent Qwen comparison matched all four IDs above. Maximum absolute logit errors were 4.66e-5 for the single prompt and 3.46e-5 for the padded pair.
+
+The [benchmark](../experiments/benchmark_generation.py) used CPU FP32, 16 PyTorch threads, one five-token prompt, one warm-up and five measured runs. All runs matched the warm-up IDs `[12095, 13, 1084, 374, 279, 7772, 3283, 304]`, yielding `" Paris. It is the largest city in"`. The reference comparison covers the first four IDs.
+
+| Metric | Median | Minimum | Maximum |
+|---|---:|---:|---:|
+| First token (ms) | 156.852 | 115.318 | 299.060 |
+| Time per subsequent token (ms) | 220.370 | 142.156 | 255.300 |
+| Decode tokens/s | 4.538 | 3.917 | 7.035 |
+| Time through token 8 (ms) | 1728.910 | 1126.280 | 2086.158 |
+
+Timing starts immediately before calling `greedy_ids`. Its optional callback timestamps each selected ID. Subtract the first timestamp from the last and divide by seven intervals to get time per output token. Its reciprocal in seconds gives decode throughput. Each column summarizes per-run measurements independently. Loading, tokenization, final text conversion, queueing and HTTP are excluded. The spread limits conclusions from this single prompt.
+
+### Concurrency regression runs
+
+The Phase 4 commands were rerun separately. The Python wait baseline took 452.0 ms sequentially and 301.9 ms threaded. The comparison harness measured 451.7 ms sequentially, 301.7 ms threaded and 307.7 ms with asyncio. Serial prime counting took 2041.83 ms in that harness.
+
+| Prime counting (ms) | 1 worker | 2 workers | 4 workers |
+|---|---:|---:|---:|
+| Python thread median | 2080.18 | 2138.26 | 2066.39 |
+| Fresh Python process pool | 2407.54 | 1357.44 | 894.41 |
+| C++ OpenMP median | 73 | 36 | 19 |
+
+All configurations counted 41,538 primes. The rebuilt C++ pool passed 20,000 tasks in 15.99 ms with four producers and four workers. The lost-update experiment reproduced 11 for separate atomic reads and writes and 12 for atomic increments. These synthetic workloads measure concurrency independently of Qwen.

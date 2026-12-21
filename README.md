@@ -2,6 +2,16 @@
 
 InferX is a learning project for building an LLM inference server with pretrained Qwen weights. The original planning conversations called it **TinyServe**. The engineering question is how to serve several users efficiently when model compute and memory are shared.
 
+**Phase 6 complete.** [Generate text offline](app/run_generation.py) with the [single-prompt wrapper](app/generation.py). All 39 Python tests passed and four greedy IDs matched Qwen. [Trace two passes and reproduce the benchmark](docs/walkthrough.md#14-phase-6-uncached-generation).
+
+For `The capital of France is`, the [CPU benchmark](experiments/benchmark_generation.py) generated eight tokens in a median 1,728.91 ms across five warm runs. Median time to first token was 156.85 ms and subsequent tokens averaged 220.37 ms apart in the median run (4.54 tokens/s). Timing starts after tokenization.
+
+```powershell
+$env:HF_HUB_OFFLINE='1'
+.\.venv\Scripts\python.exe -m app.run_generation
+.\.venv\Scripts\python.exe -m experiments.benchmark_generation
+```
+
 **Phase 5 complete.** [InferX's decoder](app/transformer.py) runs all 24 layers with Qwen's pretrained weights. [Run the offline comparison](docs/walkthrough.md#13-phase-55-through-59) for logits and uncached greedy decoding.
 
 **Phase 5.4 complete — Query, key and value projections.** [InferX QKV](app/qkv.py) uses layer 0's trained weights and biases. All three projections and head layouts matched Qwen within FP32 tolerance on a single prompt and a padded batch. [Math, measurements and commands](docs/walkthrough.md#12-phase-54-qkv-projections)
@@ -12,7 +22,7 @@ InferX is a learning project for building an LLM inference server with pretraine
 
 **Phase 4 complete.** The bounded [RequestQueue](cpp/request_queue.h) and [ThreadPool](cpp/thread_pool.h) support concurrent submission, sleeping workers and graceful shutdown. [Results and commands](#phase-4-progress) · [Worker pool walkthrough](docs/walkthrough.md#8-phase-4-worker-pool)
 
-**What works end to end today?** A valid request to `POST /generate` returns the prompt unchanged. The HTTP handler does not yet invoke the queue, engine or model. Text generation and concurrent inference remain open milestones.
+**What works end to end today?** Offline generation returns the continuation. A valid request to `POST /generate` still returns the prompt unchanged. HTTP integration and concurrent inference remain open.
 
 ## How to use this guide
 
@@ -200,7 +210,8 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 |---|---|---|
 | 1–3 | Foundations, validation and model loading | Queue and tokenizer tests passed, model load recorded. API validation tests remain open. |
 | 4 | Concurrency, synchronization, processes, asyncio and C++ thread pool | Compare workloads, reproduce and fix a race, verify bounded submission and graceful shutdown |
-| 5–7 | Attention, prefill, decode, greedy generation and sampling | Generate text, compare greedy tokens with a reference and test stopping rules |
+| 5–6 | Transformer and uncached greedy generation | Offline text, reference comparison and stopping tests passed |
+| 7 | Sampling | Implement and test temperature, top-k and top-p |
 | 8–10 | KV cache, paged allocation and prefix reuse | Compare cached and uncached outputs, test block reuse and reclamation |
 | 11–12 | Scheduling and continuous batching | Admit and retire requests during decoding, measure fairness and throughput |
 | 13 | Python and C++ integration | Benchmark a candidate hot path including binding overhead before adopting it |
