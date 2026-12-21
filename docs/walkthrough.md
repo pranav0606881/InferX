@@ -902,3 +902,37 @@ Run the Phase 6 test and verification commands above. Compare the default greedy
 For probabilities [0.15, 0.50, 0.05, 0.30], k=2 retains IDs 1 and 3 with normalized weights [0.625, 0.375]. At p=0.6 only ID 1 survives. At p=0.7 both survive because ID 3 crosses the threshold.
 
 All 56 tests passed. On the first prediction for the France prompt, the maximum probability difference against Hugging Face processors using the same logits was 1.19e-7 at T=0.8, k=40, p=0.9. The four greedy IDs still matched Qwen. HTTP integration remains separate.
+
+## 16. Phase 8 KV cache
+
+Run from the repository root with local weights.
+
+```powershell
+$env:HF_HUB_OFFLINE='1'
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m app.verify_transformer
+.\.venv\Scripts\python.exe -m app.run_generation
+.\.venv\Scripts\python.exe -m app.run_generation --no-cache
+.\.venv\Scripts\python.exe -m experiments.benchmark_generation
+```
+
+Follow [generate_ids and cached_logits](../app/transformer.py) with `use_cache=True`. The CLI enables this by default. Python callers opt in. Each call strips padding from one prompt and owns a fresh cache.
+
+1. **Prefill.** Process all five tokens of “The capital of France is” with the triangular mask. Each of 24 layers saves rotated keys and unrotated values of shape [1, 2, 5, 64] before expanding to 14 query heads. Only the last hidden state needs vocabulary scores. It predicts Paris.
+2. **Decode.** Feed Paris at position 5. Append its key and value along dimension 2. The new query [1, 14, 1, 64] sees all six keys per expanded head. A triangular mask starting at row zero would incorrectly hide five keys. The result predicts the period.
+3. **Stop.** Both paths share token selection, generator state, callbacks, EOS and context checks. Four predictions consume 5 + 1 + 1 + 1 = 8 positions per layer versus 26 uncached. The last output has yet to enter the model.
+
+**Memory.** Each FP32 position costs 24 × 2 tensors × 2 heads × 64 elements × 4 bytes = 24 KiB. Eight positions measured 196,608 bytes of KV data. This excludes temporary allocations. Concatenation copies old entries on each step. Paged allocation and cross-request reuse remain future work.
+
+**Verification.** All 60 tests passed. The [verifier](../app/verify_transformer.py) compared four last-position logit vectors on identical prefixes. Maximum absolute difference was 1.62e-5. Both paths emitted [12095, 13, 1084, 374] for greedy and for seed 7 at T=0.8, k=40, p=0.9. Greedy also matched Hugging Face. Small numerical differences can change sampled IDs near filter boundaries.
+
+**CPU benchmark.** Same five-token prompt and eight greedy IDs as Phase 6, FP32 with 16 threads. After warming each path once, five pairs alternated execution order. Every run matched the baseline IDs. Medians use the callback timing defined in Phase 6.
+
+| Mode | First token (ms) | Subsequent token (ms) | Decode tokens/s | Total (ms) |
+|---|---:|---:|---:|---:|
+| Uncached | 295.379 | 366.266 | 2.730 | 2903.426 |
+| Cached | 286.011 | 143.261 | 6.980 | 1284.872 |
+
+This short workload includes the benefit of projecting only the last position. Longer prompts and concurrent requests remain unmeasured.
+
+**Interview question — Why skip old queries?** Causal masking keeps earlier representations unchanged. The newest output needs only its own query against all keys and values. Attention still reads a growing history, so its per-step work grows linearly with sequence length.

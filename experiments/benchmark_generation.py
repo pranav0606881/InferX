@@ -1,4 +1,4 @@
-"""Measure single-prompt, uncached CPU generation after one warm-up."""
+"""Compare single-prompt CPU generation with and without KV caching."""
 
 from statistics import median
 from time import perf_counter
@@ -31,22 +31,30 @@ def benchmark(model, tokenizer, prompt, max_new_tokens):
     if not expected:
         return
 
-    runs = []
-    for _ in range(5):
-        times = []
+    if greedy_ids(*args, use_cache=True) != expected:
+        raise AssertionError("Cached warm-up differed from uncached IDs")
+    runs = {False: [], True: []}
+    for trial in range(5):
+        for cached in (bool(trial % 2), not bool(trial % 2)):
+            runs[cached].append(time_generation(args, expected, cached))
+    for cached, samples in runs.items():
+        print("Cached:", cached)
+        for name in samples[0]:
+            values = [run[name] for run in samples]
+            print(name, [round(value, 3) for value in values], "median", round(median(values), 3))
 
-        def record_token(token):
-            times.append(perf_counter() - start)
 
-        start = perf_counter()
-        generated = greedy_ids(*args, on_token=record_token)
-        if generated != expected or len(times) != len(expected):
-            raise AssertionError("Timed run differed from warm-up")
-        runs.append(metrics(times))
+def time_generation(args, expected, cached):
+    times = []
 
-    for name in runs[0]:
-        values = [run[name] for run in runs]
-        print(name, [round(value, 3) for value in values], "median", round(median(values), 3))
+    def record_token(token):
+        times.append(perf_counter() - start)
+
+    start = perf_counter()
+    generated = greedy_ids(*args, on_token=record_token, use_cache=cached)
+    if generated != expected or len(times) != len(expected):
+        raise AssertionError("Timed run differed from warm-up")
+    return metrics(times)
 
 
 if __name__ == "__main__":

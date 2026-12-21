@@ -6,7 +6,33 @@ from transformers import TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWa
 from app.sampling import Sampling, probabilities
 
 from app.model_loader import ModelLoader
-from app.transformer import forward_logits, greedy_ids, last_logits, rotary_tables
+from app.transformer import cached_logits, forward_logits, generate_ids, greedy_ids, last_logits, rotary_tables
+
+
+@torch.inference_mode()
+def verify_cache(model, batch, stops, generated):
+    ids = batch.input_ids
+    cache = None
+    errors = []
+    for token in generated:
+        full = forward_logits(model, ids, torch.ones_like(ids))[:, -1:]
+        step, cache = cached_logits(model, ids if cache is None else ids[:, -1:], cache)
+        torch.testing.assert_close(step, full, atol=1e-3, rtol=1e-4)
+        errors.append((step - full).abs().max().item())
+        ids = torch.cat((ids, ids.new_tensor([[token]])), dim=1)
+    size = sum(t.numel() * t.element_size() for pair in cache for t in pair)
+    print("Cache max logit error", max(errors), "KV bytes", size, "positions", cache[0][0].shape[2])
+    args = (model, batch.input_ids, batch.attention_mask, 4, stops)
+    if greedy_ids(*args, use_cache=True) != generated:
+        raise AssertionError("Cached greedy IDs differ")
+    draws = []
+    for cached in (False, True):
+        rng = torch.Generator(device=model.device).manual_seed(7)
+        draws.append(generate_ids(*args, sampling=Sampling(0.8, 40, 0.9),
+                                  generator=rng, use_cache=cached))
+    if draws[0] != draws[1]:
+        raise AssertionError(f"Seeded IDs differ: {draws}")
+    print("Verified seeded IDs", draws[0])
 
 
 @torch.inference_mode()
@@ -46,6 +72,7 @@ def verify(loader):
     eos = model.generation_config.eos_token_id
     stops = [eos] if isinstance(eos, int) else eos
     generated = greedy_ids(model, batch.input_ids, batch.attention_mask, 4, stops)
+    verify_cache(model, batch, stops, generated)
     # Compare raw argmax with no checkpoint-specific sampling or repetition penalties.
     reference = model.generate(
         **batch, max_new_tokens=4, do_sample=False, use_cache=False,

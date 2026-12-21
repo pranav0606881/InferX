@@ -48,7 +48,7 @@ def test_generate_text(monkeypatch, eos, stops):
 
     assert generation.generate_text(model, tokenizer, "Hello", 4) == " Paris"
     tokenizer.assert_called_once_with("Hello", return_tensors="pt")
-    greedy.assert_called_once_with(model, ids, mask, 4, stops)
+    greedy.assert_called_once_with(model, ids, mask, 4, stops, use_cache=False)
     tokenizer.decode.assert_called_once_with([5, 9], skip_special_tokens=True)
 
 

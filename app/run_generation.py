@@ -9,6 +9,7 @@ from app.model_loader import ModelLoader
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--no-cache", action="store_true", help="Recompute the entire prefix")
     parser.add_argument("--temperature", type=float, default=0.0, help="0 selects greedy decoding")
     parser.add_argument("--top-k", type=int, default=0)
     parser.add_argument("--top-p", type=float, default=1.0)
@@ -26,7 +27,7 @@ def main():
     if args.seed is not None:
         generator = torch.Generator(device=loader.model.device).manual_seed(args.seed)
     output = generate_text(loader.model, loader.tokenizer, prompt, args.max_new_tokens,
-                           sampling=sampling, generator=generator)
+                           sampling=sampling, generator=generator, use_cache=not args.no_cache)
     print("Prompt:", prompt)
     print("Generated:", repr(output))
     print("Complete:", prompt + output)
