@@ -883,3 +883,22 @@ The Phase 4 commands were rerun separately. The Python wait baseline took 452.0 
 | C++ OpenMP median | 73 | 36 | 19 |
 
 All configurations counted 41,538 primes. The rebuilt C++ pool passed 20,000 tasks in 15.99 ms with four producers and four workers. The lost-update experiment reproduced 11 for separate atomic reads and writes and 12 for atomic increments. These synthetic workloads measure concurrency independently of Qwen.
+
+## 15. Phase 7 sampling
+
+Run the Phase 6 test and verification commands above. Compare the default greedy run with this sampled run.
+
+```powershell
+.\.venv\Scripts\python.exe -m app.run_generation --temperature 0.8 --top-k 40 --top-p 0.9 --seed 7 --max-new-tokens 12
+```
+
+[generate_ids](../app/transformer.py) passes the last position's scores to [select_token](../app/sampling.py). Omitting sampling or setting temperature to zero uses argmax. Passing Sampling() explicitly enables sampling at temperature 1. The CLI defaults to zero. One generator advances across the request. Resetting the same seed on the same setup lets you replay a run.
+
+1. Subtract the largest score for numerical stability and divide by positive temperature.
+2. Keep the k highest scores. Zero disables top-k. Values above vocabulary size keep everything. At a boundary tie, torch.topk chooses exactly k entries and tied IDs may vary.
+3. Sort scores and compute cumulative probabilities after top-k. Keep the shortest prefix reaching p. A value of 1 disables this filter. Mask discarded IDs with negative infinity in original vocabulary order.
+4. Apply softmax and draw one ID with torch.multinomial. Append it and recompute the prefix as in Phase 6.
+
+For probabilities [0.15, 0.50, 0.05, 0.30], k=2 retains IDs 1 and 3 with normalized weights [0.625, 0.375]. At p=0.6 only ID 1 survives. At p=0.7 both survive because ID 3 crosses the threshold.
+
+All 56 tests passed. On the first prediction for the France prompt, the maximum probability difference against Hugging Face processors using the same logits was 1.19e-7 at T=0.8, k=40, p=0.9. The four greedy IDs still matched Qwen. HTTP integration remains separate.

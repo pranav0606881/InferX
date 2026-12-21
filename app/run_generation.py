@@ -1,14 +1,32 @@
+import argparse
+
+import torch
+
 from app.generation import generate_text
+from app.sampling import Sampling
 from app.model_loader import ModelLoader
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--temperature", type=float, default=0.0, help="0 selects greedy decoding")
+    parser.add_argument("--top-k", type=int, default=0)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--max-new-tokens", type=int, default=4)
+    parser.add_argument("--prompt", default="The capital of France is")
+    args = parser.parse_args()
+    sampling = Sampling(args.temperature, args.top_k, args.top_p)
     loader = ModelLoader()
     if not loader.load_model():
         raise SystemExit(1)
 
-    prompt = "The capital of France is"
-    output = generate_text(loader.model, loader.tokenizer, prompt, max_new_tokens=4)
+    prompt = args.prompt
+    generator = None
+    if args.seed is not None:
+        generator = torch.Generator(device=loader.model.device).manual_seed(args.seed)
+    output = generate_text(loader.model, loader.tokenizer, prompt, args.max_new_tokens,
+                           sampling=sampling, generator=generator)
     print("Prompt:", prompt)
     print("Generated:", repr(output))
     print("Complete:", prompt + output)

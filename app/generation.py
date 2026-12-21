@@ -1,6 +1,6 @@
-"""Single-prompt greedy completion using an already loaded model."""
+"""Single-prompt completion using an already loaded model."""
 
-from app.transformer import greedy_ids
+from app.transformer import generate_ids, greedy_ids
 
 
 def stop_ids(model):
@@ -12,7 +12,7 @@ def stop_ids(model):
     return eos
 
 
-def generate_text(model, tokenizer, prompt, max_new_tokens):
+def generate_text(model, tokenizer, prompt, max_new_tokens, *, sampling=None, generator=None):
     if not isinstance(prompt, str) or not prompt:
         raise ValueError("Prompt must be a nonempty string")
     if max_new_tokens < 0:
@@ -21,5 +21,9 @@ def generate_text(model, tokenizer, prompt, max_new_tokens):
     batch = tokenizer(prompt, return_tensors="pt")
     ids = batch.input_ids.to(model.device)
     mask = batch.attention_mask.to(model.device)
-    generated = greedy_ids(model, ids, mask, max_new_tokens, stop_ids(model))
+    args = (model, ids, mask, max_new_tokens, stop_ids(model))
+    if sampling is None:
+        generated = greedy_ids(*args)
+    else:
+        generated = generate_ids(*args, sampling=sampling, generator=generator)
     return tokenizer.decode(generated, skip_special_tokens=True)

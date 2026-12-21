@@ -1,6 +1,9 @@
 """Run the Phase 5 checkpoint against the locally loaded Hugging Face model."""
 
 import torch
+from transformers import TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper
+
+from app.sampling import Sampling, probabilities
 
 from app.model_loader import ModelLoader
 from app.transformer import forward_logits, greedy_ids, last_logits, rotary_tables
@@ -29,6 +32,15 @@ def verify(loader):
         torch.testing.assert_close(logits[valid], expected[valid], atol=1e-3, rtol=1e-4)
         predicted = last_logits(logits, mask).argmax(-1)
         torch.testing.assert_close(predicted, last_logits(expected, mask).argmax(-1))
+        if len(prompts) == 1:
+            scores = last_logits(logits, mask).float()
+            actual = probabilities(scores[0], Sampling(0.8, 40, 0.9))
+            for warper in (TemperatureLogitsWarper(0.8), TopKLogitsWarper(40),
+                           TopPLogitsWarper(0.9)):
+                scores = warper(ids, scores)
+            target = scores[0].softmax(dim=0)
+            torch.testing.assert_close(actual, target, atol=1e-6, rtol=1e-5)
+            print("Sampling probability max error", (actual - target).abs().max().item())
 
     batch = tokenizer(prompt, return_tensors="pt").to(model.device)
     eos = model.generation_config.eos_token_id

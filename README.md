@@ -1,5 +1,12 @@
 # InferX
 
+**Phase 7 complete.** Offline generation supports temperature, top-k, top-p and seeded multinomial draws. Greedy remains the default. [Sampling walkthrough](docs/walkthrough.md#15-phase-7-sampling) · [Implementation](app/sampling.py)
+
+```powershell
+$env:HF_HUB_OFFLINE='1'
+.\.venv\Scripts\python.exe -m app.run_generation --temperature 0.8 --top-k 40 --top-p 0.9 --seed 7 --max-new-tokens 12
+```
+
 InferX is a learning project for building an LLM inference server with pretrained Qwen weights. The original planning conversations called it **TinyServe**. The engineering question is how to serve several users efficiently when model compute and memory are shared.
 
 **Phase 6 complete.** [Generate text offline](app/run_generation.py) with the [single-prompt wrapper](app/generation.py). All 39 Python tests passed and four greedy IDs matched Qwen. [Trace two passes and reproduce the benchmark](docs/walkthrough.md#14-phase-6-uncached-generation).

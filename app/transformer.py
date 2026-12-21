@@ -6,6 +6,7 @@ import torch
 
 from app.qkv import project, project_qkv, split_heads
 from app.rmsnorm import rms_norm
+from app.sampling import select_token
 
 
 def rotary_tables(positions, width, base, dtype):
@@ -90,8 +91,14 @@ def last_logits(logits, mask):
     return logits[rows, last]
 
 
-@torch.inference_mode()
 def greedy_ids(model, input_ids, attention_mask, max_new_tokens, eos_ids, *, on_token=None):
+    return generate_ids(model, input_ids, attention_mask, max_new_tokens, eos_ids,
+                        on_token=on_token)
+
+
+@torch.inference_mode()
+def generate_ids(model, input_ids, attention_mask, max_new_tokens, eos_ids, *,
+                 sampling=None, generator=None, on_token=None):
     """Return generated IDs only for one prompt, recomputing the prefix each step."""
     if input_ids.shape[0] != 1 or max_new_tokens < 0:
         raise ValueError("Expected one prompt and a nonnegative generation limit")
@@ -101,7 +108,7 @@ def greedy_ids(model, input_ids, attention_mask, max_new_tokens, eos_ids, *, on_
         if ids.shape[1] >= model.config.max_position_embeddings:
             break
         logits = forward_logits(model, ids, torch.ones_like(ids))
-        token = logits[0, -1].argmax().item()
+        token = select_token(logits[0, -1], sampling, generator)
         if on_token is not None:
             on_token(token)
         del logits
