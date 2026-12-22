@@ -1,5 +1,7 @@
 # InferX · Code walkthrough
 
+[Phase 13 Python and C++ integration](#22-phase-13-python-and-c-integration)
+
 [Phase 12.5 mixed batching](#21-phase-125-mixed-batching)
 
 [Phase 12 continuous batching](#20-phase-12-continuous-batching)
@@ -1169,3 +1171,69 @@ Dense packed attention still computes N times K scores per head, including maske
 **Interview question.** Why skip the vocabulary projection for partial prompts? Every layer must store KV for future queries, but the next prompt token is already known. Only the final prompt position needs a distribution to start generation.
 
 Verification passed with 102 Python tests and the standalone C++ allocator. Run `.\.venv\Scripts\python.exe -m pytest -q` and `.\build\test_block_allocator.exe`.
+## 22. Phase 13 Python and C++ integration
+
+### Choosing the experiment
+
+I warmed up the Phase 12.5 run at 0793ee6 and profiled one more call to run(model, jobs, 32) with cProfile. This measures elapsed time attributed to Python calls, including synchronous CPU work below them. Nested times overlap.
+
+| Function | Calls | Cumulative ms |
+|---|---:|---:|
+| Whole run | 1 | 2394 |
+| project | 1352 | 1874 |
+| grouped_attention | 192 | 139 |
+| rms_norm | 392 | 91 |
+| rotate | 384 | 58 |
+| Both batch write_layer methods combined | 192 | 50 |
+
+The largest cost is matrix multiplication inside project. PyTorch already dispatches it to optimized native routines. Replacing those would require competitive matrix kernels. The standalone C++ block allocator also lacks the prefix trie's shared ownership rules. I chose the most frequently called normalization operation because it has several small tensor operations and a simple boundary. Even a free normalization would give only 2394 / (2394 − 91) ≈ 1.040× speedup here if other costs stayed fixed.
+
+### One token by hand
+
+A token has a vector of features. RMSNorm rescales its magnitude without subtracting its mean. For width D, compute s = 1 / √(ε + Σᵢ xᵢ² / D), then yᵢ = xᵢ s wᵢ. The learned weight w gives each feature its own scale. Positive ε keeps the denominator nonzero.
+
+Try this illustrative example after building the DLL. For [3, 4], mean square is 25/2. Choosing ε = 3.5 makes the denominator 4. Multiplying [0.75, 1] by [2, 0.5] gives [1.5, 0.5].
+
+```python
+import torch
+from app.rmsnorm import native_rms, rms_norm
+
+with torch.inference_mode(), native_rms():
+    print(rms_norm(torch.tensor([[3., 4.]]), torch.tensor([2., .5]), 3.5))
+```
+
+### Following a real batch
+
+1. [TokenScheduler.step](../app/token_scheduler.py) starts A with five tokens. After its first output, B arrives with 82 tokens. The next forward packs one A decode query and 32 B prompt queries. The hidden tensor is [1, 33, 896]. Each row is normalized independently, so no request can influence another through RMSNorm.
+2. [decoder_block](../app/transformer.py) normalizes before attention and before the feed-forward network. Eight forwards × (24 layers × 2 + one final normalization) explains 392 calls. Final normalization can see fewer rows because only ready requests need logits.
+3. [native_rms](../app/rmsnorm.py) loads a versioned C symbol with ctypes, declares pointer and integer widths and selects it in the current context. The finally block restores the prior selection even on exceptions. Wrap the scheduler loop once to avoid loading per layer. Missing DLLs fail explicitly on opt-in. Regular imports need no compiler.
+4. In inference mode, contiguous CPU FP32 inputs and a matching weight vector can go directly to [inferx_rms_v1](../cpp/rms.cpp). Python allocates a separate result. data_ptr gives the address of the first element. A contiguous row starts at offset r × D, so the kernel treats all leading dimensions as rows. It sums squares in double precision, computes a float scale and writes the scaled features in a second pass. No intermediate squared or normalized tensor is allocated.
+5. PyTorch owns the memory throughout the synchronous call. The raw function trusts buffer lengths and alignment. Never pass arbitrary pointers or mutate inputs concurrently. It rejects nulls, invalid sizes and nonpositive or nonfinite epsilon. Other layouts, dtypes and ordinary gradient-enabled execution use the reference expression. This is an inference experiment with ordinary finite activations. Reduction order and overflow behavior differ from FP32 PyTorch, so bitwise equality is not guaranteed.
+
+### Reading the measurements
+
+[benchmark_native.py](../experiments/benchmark_native.py) times five groups of 1,000 calls per shape and reports the median in microseconds per call. Inputs are synthetic FP32 with width 896 and ε = 0.000001.
+
+| Rows | Reference | Full native wrapper | Preallocated ctypes call | Null rejection |
+|---:|---:|---:|---:|---:|
+| 1 | 92.74 | 28.15 | 3.99 | 2.71 |
+| 33 | 132.24 | 93.31 | 60.10 | 2.77 |
+
+The preallocated call includes the language crossing and arithmetic. The null probe skips arithmetic but includes Python argument preparation and error checking inside C++. It approximates the cost of a tiny call. For one row the full wrapper adds about 24 µs over the preallocated call for dispatch, checks, allocation and extracting pointers. These isolated timings cannot be multiplied by 392 to predict a live run.
+
+The second test reuses [benchmark_mixed.run](../experiments/benchmark_mixed.py) with chunk 32 and budget 33 on local Qwen2.5-0.5B-Instruct CPU FP32 with four threads. One warm-up each, six measured trials each in alternating order. The reference uses the Phase 12.5 formula with the new disabled dispatch check. Both exclude DLL loading, model loading, tokenization and pool creation. Every run matched all 11 IDs from dense cached greedy generation and released the pool. Both took eight rounds including three mixed rounds.
+
+| Median | Output tok/s | Longest A gap ms | B first token ms | Total ms |
+|---|---:|---:|---:|---:|
+| Phase 12.5 path | 4.704 | 510.74 | 1412.51 | 2338.92 |
+| Native RMSNorm | 4.696 | 515.07 | 1417.74 | 2342.34 |
+
+Total milliseconds in trial order, rounded to integers, were 2452, 2408, 2302, 2263, 2374, 2304 for the reference and 2340, 2358, 2368, 2345, 2313, 1659 for native. The last native trial was unusually fast and was retained. The 0.15% median latency regression is much smaller than the variation. Leave native execution opt-in. This small sample cannot establish a reliable speedup or slowdown, parity for all prompts, or performance on GPUs.
+
+### Interview questions
+
+**Why can a faster kernel leave throughput unchanged?** Most time goes to projections. A small local saving competes with binding costs and run-to-run variation.
+
+**Why does inference mode matter?** Raw writes create no autograd graph. Training needs the PyTorch expression to compute gradients.
+
+**How would you verify correctness?** Compare tensors within tolerance, then compare actual generated IDs. Even a small change can reverse two nearly tied logits. [Tests](../tests/test_native_rms.py) also cover odd widths, zero vectors, missing libraries, error recovery and fallback. See the [README](../README.md) for commands.

@@ -1,5 +1,32 @@
 # InferX
 
+**Phase 13 complete.** [Profiling, math and results](docs/walkthrough.md#22-phase-13-python-and-c-integration) · [Python binding](app/rmsnorm.py) · [C++ kernel](cpp/rms.cpp) · [Tests](tests/test_native_rms.py)
+
+Native RMSNorm reduced the isolated single-row median from 92.74 to 28.15 µs. The matched Phase 12.5 workload took 2338.92 ms with PyTorch and 2342.34 ms with C++. All eleven output IDs matched. PyTorch remains the default. Use the native_rms() context manager around inference to opt in.
+
+### Reproduce Phase 13 on Windows x64
+
+Use the project virtual environment and locally cached Qwen weights. Extract [LLVM-MinGW 20240619 x86_64 UCRT](https://github.com/mstorsjo/llvm-mingw/releases/tag/20240619) under build. The build script also accepts -Compiler with a full clang++.exe path. Only load trusted local builds.
+
+```powershell
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+$env:Path = "$PWD\build\llvm-mingw-20240619-ucrt-x86_64\bin;$env:Path"
+.\cpp\build_rms.ps1
+.\.venv\Scripts\python.exe -m pytest -q
+foreach ($name in "test_block_allocator","test_thread_pool") {
+    clang++.exe -std=c++17 "tests/$name.cpp" -o "build/$name.exe"
+    if ($LASTEXITCODE) { throw "Compile failed" }
+    & "./build/$name.exe"
+    if ($LASTEXITCODE) { throw "Check failed" }
+}
+.\.venv\Scripts\python.exe -m experiments.benchmark_native
+.\.venv\Scripts\python.exe -c "import pstats; pstats.Stats('build/phase13.prof').strip_dirs().sort_stats('cumtime').print_stats(30)"
+```
+
+Verified 109 Python tests with the DLL present and both standalone C++ checks. Six native tests skip without the DLL. The benchmark writes a separate reference profile after timing.
+
 **Phase 12.5 complete.** [TokenScheduler](app/token_scheduler.py) splits prompts into chunks and packs them with ongoing decode work under a per-round query budget. Use this scheduler explicitly for mixed work. The Phase 11 and 12 paths remain available. [Worked example and measurements](docs/walkthrough.md#21-phase-125-mixed-batching) · [Tests](tests/test_token_scheduler.py)
 
 On the local Qwen late-arrival test, a chunk cap of 32 and budget of 33 reduced the longest streaming gap from 1,554 to 608 ms. The arriving prompt waited 1,708 ms for its first token, up from 1,070 ms.
@@ -253,7 +280,7 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 11 | Request scheduling | Interleaved generation, KV reservations, cleanup and latency verified |
 | 12 | Continuous batching | Variable histories, batched decode, dynamic membership and sampling parity verified |
 | 12.5 | Mixed batching | Chunked prefill, token budgets, packed attention and late-arrival performance verified |
-| 13 | Python and C++ integration | Benchmark a candidate hot path including binding overhead before adopting it |
+| 13 | Python and C++ integration | Profiled mixed inference and verified opt-in C++ RMSNorm parity and overhead |
 | 14–15 | API compatibility, streaming, cancellation and backpressure | Test concurrent clients, overload behavior, disconnects and resource cleanup |
 | 16–17 | Quantization, Intel GPU and NPU feasibility | Compare supported configurations with CPU on quality, latency and memory |
 | 18–19 | Metrics and Next.js dashboard | Display live queue depth, time to first token, output token rate and tail latency |
