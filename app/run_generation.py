@@ -3,6 +3,7 @@ import argparse
 import torch
 
 from app.paged_cache import PagedPool
+from app.prefix_cache import PrefixPool
 from app.generation import generate_text
 from app.sampling import Sampling
 from app.model_loader import ModelLoader
@@ -11,6 +12,7 @@ from app.model_loader import ModelLoader
 def main():
     parser = argparse.ArgumentParser()
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--prefix", action="store_true", help="Run cold and warm prefix requests")
     modes.add_argument("--paged", action="store_true", help="Use fixed-size KV blocks")
     parser.add_argument("--blocks", type=int, default=64)
     parser.add_argument("--block-size", type=int, default=16)
@@ -32,9 +34,14 @@ def main():
     if args.seed is not None:
         generator = torch.Generator(device=loader.model.device).manual_seed(args.seed)
     cache = PagedPool(loader.model, args.blocks, args.block_size) if args.paged else not args.no_cache
+    if args.prefix:
+        cache = PrefixPool(loader.model, args.blocks, args.block_size)
+        generate_text(loader.model, loader.tokenizer, prompt, 1, use_cache=cache)
     output = generate_text(loader.model, loader.tokenizer, prompt, args.max_new_tokens,
                            sampling=sampling, generator=generator, use_cache=cache)
     print("Prompt:", prompt)
+    if args.prefix:
+        print("Reused prompt tokens:", cache.last_reused)
     print("Generated:", repr(output))
     print("Complete:", prompt + output)
 

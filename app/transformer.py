@@ -4,6 +4,7 @@ import math
 from contextlib import nullcontext
 
 from app.paged_cache import PagedCache, PagedPool
+from app.prefix_cache import PrefixCache
 
 import torch
 
@@ -101,10 +102,17 @@ def cached_logits(model, input_ids, cache=None):
     length = input_ids.shape[1]
     start = 0
     pages = cache if isinstance(cache, PagedCache) else None
+    prompt = None
     if pages is not None:
         start = pages.length
         if pages.pool.model is not model or (start and length != 1):
             raise ValueError("Expected matching model and single-token decode")
+        if isinstance(pages, PrefixCache) and not start and length <= config.max_position_embeddings:
+            prompt = tuple(input_ids[0].tolist())
+            pages.match(prompt)
+            start = pages.length
+            input_ids = input_ids[:, start:]
+            length -= start
     elif cache is not None:
         if length != 1 or len(cache) != len(backbone.layers):
             raise ValueError("Decode requires one token and one KV pair per layer")
@@ -119,6 +127,9 @@ def cached_logits(model, input_ids, cache=None):
     # The newest query can attend to every cached key and itself.
     if start == 0:
         allowed = causal_mask(torch.ones_like(input_ids))
+    elif length > 1:
+        keys = torch.arange(start + length, device=x.device)
+        allowed = keys <= positions[:, None, :, None]
     else:
         allowed = torch.ones(1, 1, 1, start + 1, dtype=torch.bool, device=x.device)
     updated = []
@@ -134,6 +145,8 @@ def cached_logits(model, input_ids, cache=None):
     logits = project(normalize(x[:, -1:], backbone.norm), model.lm_head)
     if pages is not None:
         pages.length = start + length
+        if prompt is not None:
+            pages.publish(prompt)
         return logits, pages
     return logits, updated
 

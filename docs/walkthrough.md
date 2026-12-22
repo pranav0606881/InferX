@@ -969,3 +969,32 @@ Follow [generate_ids](../app/transformer.py) with use_cache=PagedPool(model, blo
 | Paged | 229.319 | 137.854 | 1204.112 |
 
 **Interview question.** Why can paging be slower? Persistent KV writes touch only new positions, but index_select still copies the history for dense attention. A kernel reading blocks directly could avoid the gather. Long-context and concurrent serving performance remain unmeasured.
+
+## 18. Phase 10 shared prefix caching
+
+```powershell
+$env:HF_HUB_OFFLINE='1'
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m app.run_generation --prefix --block-size 2
+.\.venv\Scripts\python.exe -m experiments.benchmark_prefix
+```
+
+Keep one [PrefixPool](../app/prefix_cache.py) per fixed model and inference configuration. Pass it as use_cache across calls. Like Phase 9 it supports single-owner interleaving only. The CLI primes the prompt once before generation. The five-token example reused four tokens and produced " Paris. It is".
+
+1. With illustrative IDs [3,4,5,6,7,8] and block size two, [cached_logits](../app/transformer.py) publishes three full prompt blocks after all layers and the output projection succeed. Each lookup key pairs a parent block ID with the next token tuple. Equal tokens after different histories cannot collide. Decode additions and partial tails stay private.
+2. For [3,4,5,6,7,9] the first five tokens match. Reuse 2 x floor(min(5,6-1)/2) = 4. Even an exact match needs a query because KV alone lacks next-token logits. With both requests live the tables can be [0,1,2] and [0,1,3], with active counts [2,2,1,1]. Private tails avoid copy-on-write. Sharing a partial tail would require copying its valid KV into a private block before a divergent append.
+3. Project only [7,9] at positions [4,5]. Qwen queries [1,14,2,64] attend over six positions. Gathered K and V each have shape [1,2,6,64] before head expansion. The mask [1,1,2,6] allows keys 0 through 4 in row zero and 0 through 5 in row one.
+4. Release decrements active counts even on exceptions. Private blocks return immediately. Indexed blocks remain reusable at zero references. Under pressure reclaim the least recently used eligible leaf. An ancestor stays resident until its descendants disappear. The available count includes reclaimable blocks. Lookup follows the prompt path, while eviction can scan the pool per victim.
+
+**Verification.** 74 Python tests passed, including [ownership, rollback, eviction, logits, greedy and seeded generation](../tests/test_cache.py). The standalone Phase 9 allocator test passed. Prefix management remains Python-only.
+
+**CPU prefill.** [Benchmark](../experiments/benchmark_prefix.py) with Qwen FP32, 16 threads, 128 input tokens and 256 paged slots. Median milliseconds across five rotating trials after one warm-up. Timing includes lookup, final logits and release, excluding tokenization, pool construction and priming. Every result matched dense logits within atol 0.001 and rtol 0.0001.
+
+| Block size | Dense | Paged | Cold prefix | 64 reused | Exact repeat |
+|---|---:|---:|---:|---:|---:|
+| 8 | 399.01 | 443.75 | 448.84 | 201.08 | 71.31 (120 reused) |
+| 16 | 435.23 | 432.47 | 442.42 | 265.41 | 108.93 (112 reused) |
+
+Other verification processes overlapped part of this run. These figures describe prefill on one workload. Concurrent throughput and production hit rates remain unmeasured.
+
+**Interview question.** Why protect a zero-reference ancestor? A descendant uses its physical ID as part of the history key. Recycling that ID early could silently associate old KV with a different prompt.
