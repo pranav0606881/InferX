@@ -1,5 +1,7 @@
 # InferX · Code walkthrough
 
+[Phase 12 continuous batching](#20-phase-12-continuous-batching)
+
 [Phase 5.4 QKV](#12-phase-54-qkv-projections) · [Phase 5.3 RMSNorm](#11-phase-53-rmsnorm)
 
 [Phase 5.2](#10-phase-52-tokenization-and-tensors) | **Phase 5.1** · [One-minute revision](#9-phase-51-inspecting-qwen) · [Configuration](#read-the-inspector) · [Transformer](#inside-one-decoder-layer) · [Memory](#count-the-parameters) · [Next token](#from-logits-to-text) · [Self-check](#quick-self-check)
@@ -1034,3 +1036,41 @@ with DecodeScheduler(pool, 2, [tokenizer.eos_token_id]) as scheduler:
 Times start at submission. Wait ends at admission, first token time at sampling, and completion at retirement. Slot use divides emitted tokens by rounds times slot count. Both policies made 12 model calls. Two slots reduced waiting but increased mean completion time on this small burst. This run cannot establish a general throughput gain.
 
 **Interview question.** Why is checking free blocks at admission insufficient? Two short prefills can fit today and both need the last free block during decode. Reserving future growth prevents this conflict.
+
+## 20. Phase 12 Continuous batching
+
+Run the example above with the default scheduler for Phase 12 or pass `batched=False` for Phase 11. Each round rebuilds the batch from returning requests. New arrivals get separate prefills, since they can have several queries and prefix hits. A lone returning row uses the existing cached path.
+
+**Trace the benchmark.** A, B and C need 6, 2 and 4 outputs. With two slots the [scheduler](../app/decode_scheduler.py) runs these forwards.
+
+| Round | Model calls | Outcome |
+|---|---|---|
+| 1 | Prefill A, prefill B | Both sample their first tokens |
+| 2 | Decode AB together | B releases its blocks |
+| 3 | Decode A, prefill C | C takes the vacancy |
+| 4 to 6 | Decode AC together each round | Both finish in round 6 |
+
+That gives eight calls for twelve tokens. Phase 11 makes twelve calls for the same events. Continuous refers to changing membership between rounds. No background thread is required.
+
+**Worked example with illustrative IDs.** Suppose A and B hold 3 and 5 cached tokens and just sampled 9 and 11. The [forward](../app/transformer.py) embeds [[9], [11]] into [2, 1, hidden]. Rotary angles use positions 3 and 5. For a frequency of 0.1 radians per token the angles are 0.3 and 0.5 radians. The [page mapping](../app/paged_cache.py) reserves one destination per request. Each layer writes both new keys and values, then gathers histories in logical order into [2, KV heads, 6, head width] per tensor. The shorter row repeats a valid slot to avoid reading uninitialized memory.
+
+After grouping heads, scores are Q times transposed K divided by the square root of head width. The [2, 1, 1, 6] mask broadcasts across heads. A allows 111100 and B allows 111111. With equal scores A averages four values and B averages six. A triangular mask starting at zero would hide most of the history. The output projection gives [2, 1, vocabulary]. Each request samples its own row with its own settings and generator. Floating point rounding can change close decisions.
+
+Logical lengths advance after the vocabulary projection succeeds. On a failed shared forward the scheduler releases all participating caches. If sampling fails, later rows in that forward are cancelled because replay would append the same token twice. Keep the context manager around the loop to release other requests on exit.
+
+**Interview question.** Why might batching be slower for very different lengths? Dense attention processes B times the longest history, even if most entries are masked. Grouping similar lengths could reduce waste at the cost of delaying some requests.
+
+**Local measurements.** Qwen2.5-0.5B-Instruct, CPU FP32, same three capital-city prompts and timing boundaries as Phase 11. The [benchmark](../experiments/benchmark_scheduler.py) alternates forward and reverse order, warms up once and takes the median of three trials per mode. Every run checks greedy IDs against dense cached generation. Times are per-request means in milliseconds.
+
+| CPU settings | Mode | Tokens/s | Wait | First token | Completion |
+|---|---|---:|---:|---:|---:|
+| Default | Serial | 2.83 | 1483.16 | 2399.14 | 2894.95 |
+| Default | Phase 11 | 2.63 | 803.19 | 2411.46 | 3862.29 |
+| Default | Phase 12 | 1.06 | 1845.50 | 4126.37 | 9376.25 |
+| Four threads | Serial | 6.61 | 702.26 | 886.99 | 1307.55 |
+| Four threads | Phase 11 | 6.68 | 244.61 | 576.54 | 1393.55 |
+| Four threads | Phase 12 | 7.65 | 205.54 | 529.71 | 1239.86 |
+
+Use the [README commands](../README.md) in a fresh PowerShell session. Omit the two thread settings for the default run. Four threads gave a 14.5% throughput improvement over interleaving. Default settings showed a regression despite fewer calls. These separate runs cannot isolate thread overhead from machine load or establish performance for long contexts or GPUs.
+
+Verification passed with 88 Python tests (`.\.venv\Scripts\python.exe -m pytest -q`) and the standalone allocator (`.\build\test_block_allocator.exe`). The [scheduler tests](../tests/test_decode_scheduler.py) compare logits with full recomputation and check seeded sampling on a miniature Qwen.

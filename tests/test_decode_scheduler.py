@@ -109,3 +109,107 @@ def test_failure_releases_shared_blocks(model, monkeypatch):
         s.step()
     assert a.reason == "failed" and b.reason == "cancelled"
     assert pool.available == 6 and not s.pending and not s.reserved
+
+
+@pytest.mark.parametrize("pool_type", [PagedPool, PrefixPool])
+def test_ragged_forward(model, pool_type, monkeypatch):
+    from app import transformer as tr
+
+    pool = pool_type(model, 8, 2)
+    pool.storage.fill_(float("nan"))
+    prompts = [torch.tensor([[3, 4, 5]]), torch.tensor([[3, 4, 6, 7, 8]])]
+    with pool.request() as a, pool.request() as b:
+        for ids, cache in zip(prompts, (a, b)):
+            tr.cached_logits(model, ids, cache)
+        with pytest.raises(ValueError):
+            tr.batched_decode_logits(model, torch.ones(2, 1, dtype=torch.long), [a, a])
+        for step in range(2):
+            tokens = torch.tensor([[9 + step], [11 + step]])
+            prompts = [torch.cat((ids, row[None]), 1) for ids, row in zip(prompts, tokens)]
+            expected = torch.cat([
+                tr.forward_logits(model, ids, torch.ones_like(ids))[:, -1:] for ids in prompts
+            ])
+            calls = []
+            original = tr.decoder_block
+
+            def record(x, layer, tables, allowed, **kwargs):
+                calls.append(x.shape)
+                assert allowed.shape == (2, 1, 1, 6 + step)
+                assert allowed.sum(-1).flatten().tolist() == [4 + step, 6 + step]
+                return original(x, layer, tables, allowed, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(tr, "decoder_block", record)
+                actual = tr.batched_decode_logits(model, tokens, [a, b])
+            assert calls == [(2, 1, 16)] * 2
+            assert actual.shape == (2, 1, 32)
+            assert [a.length, b.length] == [4 + step, 6 + step]
+            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+    assert pool.available == 8
+
+
+def test_dynamic_batch(model, monkeypatch):
+    calls = []
+    original = ds.batched_decode_logits
+
+    def record(model, ids, caches):
+        calls.append([c.length for c in caches])
+        return original(model, ids, caches)
+
+    monkeypatch.setattr(ds, "batched_decode_logits", record)
+    pool = PrefixPool(model, 10, 2)
+    with ds.DecodeScheduler(pool, 2) as s:
+        a = submit(s, "A", 5)
+        b = submit(s, "B", 2, (1,))
+        s.step()
+        c = submit(s, "C", 3, (3, 4, 6))
+        assert [k for k, _ in s.step()] == ["A", "B"]
+        assert b.reason == "limit" and c.status == "waiting"
+        s.step()
+        s.step()
+        s.cancel("A")
+        assert [k for k, _ in s.step()] == ["C"]
+        assert a.reason == "cancelled" and not s.reserved
+        assert calls == [[3, 1], [5, 3]]
+    assert pool.available == 10
+
+
+def test_partial_batch_write_failure(model, monkeypatch):
+    from app.paged_cache import DecodeBatch
+
+    pool = PrefixPool(model, 6, 2)
+    with ds.DecodeScheduler(pool, 2) as s:
+        states = [submit(s, key, 3, (3, 4)) for key in "ABC"]
+        s.step()
+        original = DecodeBatch.write_layer
+
+        def fail(self, *args):
+            original(self, *args)
+            raise RuntimeError("partial write")
+
+        monkeypatch.setattr(DecodeBatch, "write_layer", fail)
+        with pytest.raises(RuntimeError, match="partial write"):
+            s.step()
+        assert [r.status for r in states] == ["failed", "failed", "waiting"]
+        assert not s.reserved and pool.available == 6
+        assert s.step()[0][0] == "C"
+    assert pool.available == 6
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_mixed_sampling_and_retirement(model, batched):
+    pool = PrefixPool(model, 12, 2)
+    with ds.DecodeScheduler(pool, 3, batched=batched) as s:
+        cases = [((3, 4, 5), 5, None), ((3, 4, 6, 7), 2, Sampling(0.7, 8, 0.9)),
+                 ((8,), 4, Sampling(1.2, 16, 0.8))]
+        states = [submit(s, str(i), n, tokens, sampling=settings,
+                         generator=torch.Generator().manual_seed(i))
+                  for i, (tokens, n, settings) in enumerate(cases)]
+        while s.pending:
+            s.step()
+        for i, (tokens, n, settings) in enumerate(cases):
+            ids = torch.tensor([tokens])
+            assert states[i].generated_ids == generate_ids(
+                model, ids, ids.ne(0), n, [], sampling=settings,
+                generator=torch.Generator().manual_seed(i), use_cache=True)
+    assert pool.available == 12

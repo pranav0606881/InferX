@@ -65,3 +65,24 @@ class PagedCache:
         # Dense attention expects [batch, heads, tokens, width].
         history = data.index_select(1, slots).transpose(1, 2)
         return history[0:1], history[1:2]
+
+
+class DecodeBatch:
+    """Map logical histories to physical slots once per round."""
+
+    def __init__(self, caches):
+        self.pool = caches[0].pool
+        rows = [cache.reserve(cache.length + 1) for cache in caches]
+        self.destinations = torch.stack([row[-1] for row in rows])
+        # Repeat a valid slot for masked padding so stale NaNs never enter V.
+        width = max(row.numel() for row in rows)
+        self.slots = torch.stack([
+            torch.cat((row, row[:1].expand(width - row.numel()))) for row in rows
+        ])
+
+    def write_layer(self, layer, slots, k, v):
+        data = self.pool.storage[layer]
+        for target, source in zip(data, (k, v)):
+            target.index_copy_(0, self.destinations, source.squeeze(2))
+        # [2, B, T, Hkv, D] -> [2, B, Hkv, T, D]
+        return data[:, self.slots].transpose(2, 3).unbind(0)

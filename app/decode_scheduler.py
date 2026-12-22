@@ -8,7 +8,7 @@ import torch
 
 from app.paged_cache import PagedCache, PagedPool
 from app.sampling import Sampling, select_token
-from app.transformer import cached_logits
+from app.transformer import batched_decode_logits, cached_logits
 
 
 @dataclass(eq=False)
@@ -39,9 +39,10 @@ class RequestState:
 class DecodeScheduler(AbstractContextManager):
     """Submit between rounds. Use as a context manager for early exit cleanup."""
 
-    def __init__(self, pool: PagedPool, max_active: int, eos_ids=(), *, clock=perf_counter):
+    def __init__(self, pool: PagedPool, max_active: int, eos_ids=(), *, batched=True, clock=perf_counter):
         if type(max_active) is not int or max_active < 1:
             raise ValueError("Expected a positive concurrency limit")
+        self.batched = batched
         self.pool = pool
         self.capacity = pool.available
         self.max_active = max_active
@@ -115,23 +116,50 @@ class DecodeScheduler(AbstractContextManager):
             state.admitted = self.clock()
 
         events = []
-        for state in list(self.active.values()):
+        active = list(self.active.values())
+        # Returning requests precede newly admitted prompts.
+        rows = [s for s in active if s.cache is not None]
+        if self.batched and len(rows) > 1:
+            try:
+                logits = batched_decode_logits(
+                    self.pool.model, torch.cat([s.ids for s in rows]), [s.cache for s in rows]
+                )
+            except Exception:
+                for state in rows:
+                    self._retire(state, "failed")
+                raise
+            for i, state in enumerate(rows):
+                try:
+                    self._emit(state, logits[i, -1], events)
+                except Exception:
+                    # Later rows already appended KV and cannot replay this step.
+                    self._retire(state, "failed")
+                    for other in rows[i + 1:]:
+                        self.cancel(other.request_id)
+                    raise
+            del logits
+            active = active[len(rows):]
+
+        for state in active:
             try:
                 if state.cache is None:
                     state.cache = state.scope.enter_context(self.pool.request())
                 logits, _ = cached_logits(self.pool.model, state.ids, state.cache)
-                token = select_token(logits[0, -1], state.sampling, state.generator)
-                if state.first_token is None:
-                    state.first_token = self.clock()
-                state.generated_ids.append(token)
-                events.append((state.request_id, token))
-                if token in self.eos:
-                    self._retire(state, "eos")
-                elif len(state.generated_ids) == state.limit:
-                    self._retire(state, state.stop_reason)
-                else:
-                    state.ids = state.ids.new_tensor([[token]])
+                self._emit(state, logits[0, -1], events)
             except Exception:
                 self._retire(state, "failed")
                 raise
         return events
+
+    def _emit(self, state, logits, events):
+        token = select_token(logits, state.sampling, state.generator)
+        if state.first_token is None:
+            state.first_token = self.clock()
+        state.generated_ids.append(token)
+        events.append((state.request_id, token))
+        if token in self.eos:
+            self._retire(state, "eos")
+        elif len(state.generated_ids) == state.limit:
+            self._retire(state, state.stop_reason)
+        else:
+            state.ids = state.ids.new_tensor([[token]])

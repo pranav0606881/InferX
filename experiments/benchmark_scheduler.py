@@ -8,9 +8,9 @@ from app.prefix_cache import PrefixPool
 from app.transformer import generate_ids
 
 
-def run(model, jobs, width):
+def run(model, jobs, width, batched=False):
     pool = PrefixPool(model, 8, 4)
-    with DecodeScheduler(pool, width) as scheduler:
+    with DecodeScheduler(pool, width, batched=batched) as scheduler:
         start = perf_counter()
         states = [scheduler.submit(name, ids, mask, limit)
                   for name, ids, mask, limit in jobs]
@@ -36,16 +36,16 @@ def benchmark(model, tokenizer):
         jobs.append((name, data.input_ids, data.attention_mask, limit))
     expected = [generate_ids(model, ids, mask, n, [], use_cache=True)
                 for _, ids, mask, n in jobs]
-    samples = {1: [], 2: []}
+    samples = {"serial": [], "phase11": [], "phase12": []}
     for trial in range(4):
-        for width in ((1, 2) if trial % 2 == 0 else (2, 1)):
-            states, rounds, metrics = run(model, jobs, width)
+        for mode in (samples if trial % 2 == 0 else reversed(samples)):
+            states, rounds, metrics = run(model, jobs, 1 if mode == "serial" else 2, mode == "phase12")
             assert [s.generated_ids for s in states] == expected
             if trial:
-                samples[width].append(metrics)
+                samples[mode].append(metrics)
             else:
-                print(width, rounds, flush=True)
-    print("slots  tok/s  mean_wait_ms  mean_TTFT_ms  mean_latency_ms  slot_use_%")
+                print(mode, rounds, flush=True)
+    print("mode  tok/s  mean_wait_ms  mean_TTFT_ms  mean_latency_ms  slot_use_%")
     for width, rows in samples.items():
         print(width, *(round(median(col), 2) for col in zip(*rows)))
 

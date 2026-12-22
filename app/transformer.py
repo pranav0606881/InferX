@@ -3,7 +3,7 @@
 import math
 from contextlib import nullcontext
 
-from app.paged_cache import PagedCache, PagedPool
+from app.paged_cache import DecodeBatch, PagedCache, PagedPool
 from app.prefix_cache import PrefixCache
 
 import torch
@@ -192,3 +192,32 @@ def generate_ids(model, input_ids, attention_mask, max_new_tokens, eos_ids, *,
             next_id = ids.new_tensor([[token]])
             ids = next_id if use_cache else torch.cat([ids, next_id], dim=1)
     return generated
+
+
+@torch.inference_mode()
+def batched_decode_logits(model, input_ids, caches):
+    """Append one token per live request and return [B, 1, vocabulary]."""
+    if (not caches or input_ids.shape != (len(caches), 1)
+            or len(set(caches)) != len(caches)):
+        raise ValueError("Expected one token per distinct cache")
+    pool = caches[0].pool
+    config = model.config
+    if pool.model is not model or any(
+        c.pool is not pool or c.closed or not 0 < c.length < config.max_position_embeddings
+        for c in caches
+    ):
+        raise ValueError("Expected live prefilled caches with room in one model pool")
+
+    x = model.model.embed_tokens(input_ids)
+    positions = torch.tensor([[c.length] for c in caches], device=x.device)
+    width = config.hidden_size // config.num_attention_heads
+    tables = rotary_tables(positions, width, config.rope_parameters["rope_theta"], x.dtype)
+    batch = DecodeBatch(caches)
+    keys = torch.arange(batch.slots.size(1), device=x.device)
+    allowed = keys <= positions[:, None, :, None]
+    for index, layer in enumerate(model.model.layers):
+        x, _ = decoder_block(x, layer, tables, allowed, pages=batch, layer_index=index)
+    logits = project(normalize(x, model.model.norm), model.lm_head)
+    for cache in caches:
+        cache.length += 1
+    return logits

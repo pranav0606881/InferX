@@ -1,5 +1,14 @@
 # InferX
 
+**Phase 12 complete.** The [scheduler](app/decode_scheduler.py) batches returning rows in one [forward](app/transformer.py) with individual positions and masked KV histories. Prefill stays separate. On the local Qwen burst, Phase 12 reached 7.65 tokens/s versus 6.68 for Phase 11 with four threads. Default settings reversed the result (1.06 versus 2.63). [Trace, measurements and limitations](docs/walkthrough.md#20-phase-12-continuous-batching) · [Tests](tests/test_decode_scheduler.py)
+
+```powershell
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+.\.venv\Scripts\python.exe -m experiments.benchmark_scheduler
+```
+
 **Phase 11 complete.** Run `.\.venv\Scripts\python.exe -m experiments.benchmark_scheduler` from the project root. The [decode scheduler](app/decode_scheduler.py) admits requests in FIFO order, budgets KV blocks and advances each active sequence once per round. [Walkthrough](docs/walkthrough.md#19-phase-11-request-scheduling) · [Tests](tests/test_decode_scheduler.py)
 
 **Phase 10 complete.** Run `.\.venv\Scripts\python.exe -m app.run_generation --prefix --block-size 2` to prime a pool and reuse four of five prompt tokens. Dense caching remains the default. See the [shared pool](app/prefix_cache.py), [prefill benchmark](experiments/benchmark_prefix.py) and [walkthrough](docs/walkthrough.md#18-phase-10-shared-prefix-caching).
@@ -231,7 +240,7 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 9 | Paged allocation | Block reclamation, reuse and Phase 8 parity verified |
 | 10 | Prefix reuse | Shared ownership, cleanup, eviction and suffix parity verified |
 | 11 | Request scheduling | Interleaved generation, KV reservations, cleanup and latency verified |
-| 12 | Continuous batching | Combine active decode rows in one forward pass |
+| 12 | Continuous batching | Variable histories, batched decode, dynamic membership and sampling parity verified |
 | 13 | Python and C++ integration | Benchmark a candidate hot path including binding overhead before adopting it |
 | 14–15 | API compatibility, streaming, cancellation and backpressure | Test concurrent clients, overload behavior, disconnects and resource cleanup |
 | 16–17 | Quantization, Intel GPU and NPU feasibility | Compare supported configurations with CPU on quality, latency and memory |
