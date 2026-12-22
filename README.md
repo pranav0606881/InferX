@@ -1,5 +1,7 @@
 # InferX
 
+**Phase 11 complete.** Run `.\.venv\Scripts\python.exe -m experiments.benchmark_scheduler` from the project root. The [decode scheduler](app/decode_scheduler.py) admits requests in FIFO order, budgets KV blocks and advances each active sequence once per round. [Walkthrough](docs/walkthrough.md#19-phase-11-request-scheduling) · [Tests](tests/test_decode_scheduler.py)
+
 **Phase 10 complete.** Run `.\.venv\Scripts\python.exe -m app.run_generation --prefix --block-size 2` to prime a pool and reuse four of five prompt tokens. Dense caching remains the default. See the [shared pool](app/prefix_cache.py), [prefill benchmark](experiments/benchmark_prefix.py) and [walkthrough](docs/walkthrough.md#18-phase-10-shared-prefix-caching).
 
 **Phase 9 complete.** Run `.\.venv\Scripts\python.exe -m app.run_generation --paged --blocks 64 --block-size 16` for paged KV storage. Phase 8 remains the default. See the [walkthrough](docs/walkthrough.md#17-phase-9-paged-kv-cache), [PyTorch pool](app/paged_cache.py) and [standalone C++ allocator](cpp/block_allocator.h).
@@ -228,7 +230,8 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 8 | KV cache | Cached logits, greedy and seeded IDs verified and CPU latency measured |
 | 9 | Paged allocation | Block reclamation, reuse and Phase 8 parity verified |
 | 10 | Prefix reuse | Shared ownership, cleanup, eviction and suffix parity verified |
-| 11–12 | Scheduling and continuous batching | Admit and retire requests during decoding, measure fairness and throughput |
+| 11 | Request scheduling | Interleaved generation, KV reservations, cleanup and latency verified |
+| 12 | Continuous batching | Combine active decode rows in one forward pass |
 | 13 | Python and C++ integration | Benchmark a candidate hot path including binding overhead before adopting it |
 | 14–15 | API compatibility, streaming, cancellation and backpressure | Test concurrent clients, overload behavior, disconnects and resource cleanup |
 | 16–17 | Quantization, Intel GPU and NPU feasibility | Compare supported configurations with CPU on quality, latency and memory |

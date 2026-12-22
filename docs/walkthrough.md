@@ -998,3 +998,39 @@ Keep one [PrefixPool](../app/prefix_cache.py) per fixed model and inference conf
 Other verification processes overlapped part of this run. These figures describe prefill on one workload. Concurrent throughput and production hit rates remain unmeasured.
 
 **Interview question.** Why protect a zero-reference ancestor? A descendant uses its physical ID as part of the history key. Recycling that ID early could silently associate old KV with a different prompt.
+
+## 19. Phase 11 Request scheduling
+
+The [scheduler](../app/decode_scheduler.py) takes tokenized prompts. Keep the pool exclusive to one scheduler. Submit new arrivals between calls to `step()`. Each returned state retains output IDs and timestamps in seconds. Use a separate seeded generator per sampled request for reproducible replay.
+
+```python
+from app.decode_scheduler import DecodeScheduler
+from app.prefix_cache import PrefixPool
+
+# Use the loaded CPU model and tokenizer from ModelLoader.
+pool = PrefixPool(model, blocks=8, block_size=4)
+with DecodeScheduler(pool, 2, [tokenizer.eos_token_id]) as scheduler:
+    for key, text, limit in [("A", "What is gravity?", 6), ("B", "Hello", 2),
+                             ("C", "What is light?", 4)]:
+        data = tokenizer(text, return_tensors="pt")
+        scheduler.submit(key, data.input_ids, data.attention_mask, limit)
+    while scheduler.pending:
+        print(scheduler.step())
+```
+
+**Admission.** Strip masked positions and clamp the output budget G to the remaining context. Zero work finishes immediately. For P prompt tokens and block size B, reserve ceil((P + G - 1) / B) blocks. Prefill produces token one, and only G - 1 generated tokens are fed back. For P = 5, G = 4 and B = 4, eight cached tokens occupy two blocks. Reject impossible requests before enqueueing. If the oldest waiting request cannot fit, younger ones wait too. This protects large requests at the cost of idle slots. Reservations assume no sharing. Physical allocation remains incremental and shared prefixes can still save prefill work.
+
+**Service.** Each active request gets one turn in admission order. Prefill consumes [1, P] IDs, possibly skipping matched blocks internally. Decode consumes [1, 1]. Both produce [1, 1, vocabulary] logits. Equal turns can take different amounts of time. A long prefill delays later turns. Phase 12 can combine compatible decode rows while retaining separate histories and positions.
+
+**Retirement.** EOS, budget and context stops close the request scope and return its reservation. Call `scheduler.cancel(key)` for waiting or active work. An inference error releases the failed request and propagates. Exiting the context cancels remaining work. A prefix block may remain indexed with zero owners and can be reclaimed. Check pool availability after the run.
+
+**Verification.** 82 Python tests and the standalone C++ allocator test passed. The [benchmark](../experiments/benchmark_scheduler.py) checks greedy IDs against independent dense cached generation. CPU FP32 Qwen, three simultaneous prompts, fixed outputs of 6, 2 and 4 tokens, EOS disabled, fresh prefix pool per run. Medians of three alternating trials after warm-up, excluding loading, tokenization and pool construction.
+
+| Slots | Tokens/s | Mean wait ms | Mean first token ms | Mean completion ms | Slot use |
+|---|---:|---:|---:|---:|---:|
+| 1 | 3.76 | 1132.16 | 1736.44 | 2195.94 | 100% |
+| 2 | 3.71 | 616.76 | 1634.45 | 2732.82 | 100% |
+
+Times start at submission. Wait ends at admission, first token time at sampling, and completion at retirement. Slot use divides emitted tokens by rounds times slot count. Both policies made 12 model calls. Two slots reduced waiting but increased mean completion time on this small burst. This run cannot establish a general throughput gain.
+
+**Interview question.** Why is checking free blocks at admission insufficient? Two short prefills can fit today and both need the last free block during decode. Reserving future growth prevents this conflict.
