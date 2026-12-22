@@ -3,7 +3,7 @@
 import math
 from contextlib import nullcontext
 
-from app.paged_cache import DecodeBatch, PagedCache, PagedPool
+from app.paged_cache import DecodeBatch, PackedBatch, PagedCache, PagedPool
 from app.prefix_cache import PrefixCache
 
 import torch
@@ -220,4 +220,50 @@ def batched_decode_logits(model, input_ids, caches):
     logits = project(normalize(x, model.model.norm), model.lm_head)
     for cache in caches:
         cache.length += 1
+    return logits
+
+
+@torch.inference_mode()
+def mixed_logits(model, chunks, caches, ready):
+    """Append variable chunks. Return [ready rows, V] in request order."""
+    if (not caches or len(chunks) != len(caches) or len(ready) != len(caches)
+            or len(set(caches)) != len(caches)):
+        raise ValueError("Expected one chunk and readiness flag per distinct cache")
+    pool = caches[0].pool
+    config = model.config
+    counts, positions, outputs = [], [], []
+    total = 0
+    for ids, cache, emit in zip(chunks, caches, ready):
+        if (cache.pool is not pool or pool.model is not model or cache.closed
+                or ids.ndim != 2 or ids.size(0) != 1 or not ids.size(1)
+                or cache.length + ids.size(1) > config.max_position_embeddings):
+            raise ValueError("Invalid chunk, model, cache or context length")
+        count = ids.size(1)
+        counts.append(count)
+        positions.extend(range(cache.length, cache.length + count))
+        total += count
+        if emit:
+            outputs.append(total - 1)
+
+    x = model.model.embed_tokens(torch.cat(chunks, dim=1))
+    pos = torch.tensor([positions], device=x.device)
+    width = config.hidden_size // config.num_attention_heads
+    tables = rotary_tables(pos, width, config.rope_parameters["rope_theta"], x.dtype)
+    pages = PackedBatch(caches, counts)
+    allowed = torch.zeros((1, 1, total, pages.slots.numel()), device=x.device, dtype=torch.bool)
+    q = k = 0
+    for cache, count in zip(caches, counts):
+        end = cache.length + count
+        keys = torch.arange(end, device=x.device)
+        allowed[0, 0, q:q + count, k:k + end] = keys <= pos[0, q:q + count, None]
+        q += count
+        k += end
+    for index, layer in enumerate(model.model.layers):
+        x, _ = decoder_block(x, layer, tables, allowed, pages=pages, layer_index=index)
+    if outputs:
+        logits = project(normalize(x[0, outputs], model.model.norm), model.lm_head)
+    else:
+        logits = x.new_empty((0, model.lm_head.weight.size(0)))
+    for cache, count in zip(caches, counts):
+        cache.length += count
     return logits

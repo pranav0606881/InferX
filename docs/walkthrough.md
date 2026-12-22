@@ -1,5 +1,7 @@
 # InferX · Code walkthrough
 
+[Phase 12.5 mixed batching](#21-phase-125-mixed-batching)
+
 [Phase 12 continuous batching](#20-phase-12-continuous-batching)
 
 [Phase 5.4 QKV](#12-phase-54-qkv-projections) · [Phase 5.3 RMSNorm](#11-phase-53-rmsnorm)
@@ -1074,3 +1076,96 @@ Logical lengths advance after the vocabulary projection succeeds. On a failed sh
 Use the [README commands](../README.md) in a fresh PowerShell session. Omit the two thread settings for the default run. Four threads gave a 14.5% throughput improvement over interleaving. Default settings showed a regression despite fewer calls. These separate runs cannot isolate thread overhead from machine load or establish performance for long contexts or GPUs.
 
 Verification passed with 88 Python tests (`.\.venv\Scripts\python.exe -m pytest -q`) and the standalone allocator (`.\build\test_block_allocator.exe`). The [scheduler tests](../tests/test_decode_scheduler.py) compare logits with full recomputation and check seeded sampling on a miniature Qwen.
+
+## 21. Phase 12.5 Mixed batching
+
+Phase 12 returns events only after the whole round. If B arrives while A is streaming, A can finish computing its token and then wait for B's entire prompt before the caller receives that token. Phase 12.5 breaks B's prompt into smaller pieces. Each piece can run in the same transformer call as A's next token.
+
+### Run the example
+
+Use the offline environment settings in the [README](../README.md). The following Python runs from the project root with the local model available.
+
+```python
+from app.model_loader import ModelLoader
+from app.prefix_cache import PrefixPool
+from app.token_scheduler import TokenScheduler
+
+loader = ModelLoader()
+assert loader.load_model()
+pool = PrefixPool(loader.model, blocks=32, block_size=8)
+
+def add(s, key, prompt, limit):
+    data = loader.tokenizer(prompt, return_tensors="pt")
+    return s.submit(key, data.input_ids, data.attention_mask, limit)
+
+with TokenScheduler(pool, 2, token_budget=33, chunk_size=32) as s:
+    a = add(s, "A", "The capital of France is", 8)
+    print(s.step())
+    b = add(s, "B", "Water flows downhill. " * 20 + "Why?", 3)
+    while s.pending:
+        events = s.step()
+        print(s.last_plan, events)
+    for state in (a, b):
+        print(state.request_id, loader.tokenizer.decode(state.generated_ids))
+```
+
+The example disables EOS to fix output counts. Pass the model's EOS IDs to the scheduler for early stopping. A plan entry gives the request ID, operation and number of new input tokens. An empty event list is valid while prefill is incomplete. Always drain using `pending`.
+
+### Scheduling and memory
+
+The [scheduler](../app/token_scheduler.py) reuses FIFO admission and the [existing KV reservation](../app/decode_scheduler.py). Three controls have different units.
+
+* `max_active` limits admitted requests.
+* `token_budget` limits the sum of new queries per forward. Cached history and prefix hits cost no new queries, though attending to cached keys still takes work.
+* `chunk_size` limits each prefill slice. A decoding request always takes one query.
+
+Select up to the budget in active order and give each selected request one query. Spend remaining tokens in that order up to each chunk cap and remaining prompt length. Move served survivors behind skipped requests. This guarantees turns even with budget one. Earlier prefills can receive more spare tokens. There is no deadline guarantee. FIFO admission can still block behind a large reservation.
+
+With a block size of eight, A reserves ceil((5 + 8 - 1) / 8) = 2 blocks and B reserves ceil((82 + 3 - 1) / 8) = 11. The last sampled token is never forwarded. Chunking bounds work per call while keeping future KV capacity reserved.
+
+| Round | A input | B input | New queries | Output events |
+|---|---|---|---:|---|
+| 1 | Prompt 5 | Absent | 5 | A1 |
+| 2 | A1 | Prompt 1–32 | 33 | A2 |
+| 3 | A2 | Prompt 33–64 | 33 | A3 |
+| 4 | A3 | Prompt 65–82 | 19 | A4, B1 |
+| 5 | A4 | B1 | 2 | A5, B2 |
+| 6 | A5 | B2 | 2 | A6, B3 |
+| 7 and 8 | A6 then A7 | Retired | 1 each | A7 then A8 |
+
+### Packed attention
+
+In [mixed_logits](../app/transformer.py), let row i have cached length p_i and chunk length n_i. There are N = sum(n_i) queries and K = sum(p_i + n_i) keys. Concatenate the chunks along the token dimension. Query j within row i uses rotary position p_i + j. It may attend only to keys from i with local index at most p_i + j.
+
+For example, A has two cached tokens and one new token, B has no cache and two new tokens. Local positions are [2, 0, 1]. The allowed mask is
+
+```text
+        A0 A1 A2 | B0 B1
+A2       1  1  1 |  0  0
+B0       0  0  0 |  1  0
+B1       0  0  0 |  1  1
+```
+
+A global triangular mask would leak A's history to B. The [packed page mapping](../app/paged_cache.py) writes only new KV slots and gathers each full logical history in order. Shared read-only prefixes can occur in multiple histories. A prompt matches once on its first slice and publishes complete blocks after the final slice. Partial chunks consume no sampling randomness.
+
+For round 2 above N = 33 and K = 38. Qwen embeddings are [1, 33, 896], Q is [1, 14, 33, 64], K and V are each [1, 2, 38, 64]. Grouped attention expands the two KV heads to fourteen query heads. The mask [1, 1, 33, 38] broadcasts over heads. Only A needs logits, so the vocabulary projection produces [1, 151936]. In round 4 the selected packed indices are 0 and 18. Pure decode rounds reuse the Phase 12 forward.
+
+Cache lengths advance after successful computation. A failed shared step retires selected live requests and releases their references. Skipped rows can continue. Context exit cancels outstanding work. [Tests](../tests/test_token_scheduler.py) inspect the mask and layer calls, compare logits and output IDs with independent inference, and exercise budget-one rotation, prefix reuse, cancellation, EOS, context limits and partial writes.
+
+### Local benchmark
+
+Run `.\.venv\Scripts\python.exe -m experiments.benchmark_mixed` with the README environment. The [benchmark](../experiments/benchmark_mixed.py) uses the example above, Qwen2.5-0.5B-Instruct CPU FP32, four threads, a fresh pool per trial, one warm-up per mode and three measured trials alternating order. Each run matched dense cached greedy generation. Times exclude model loading, tokenization and pool construction.
+
+| Mode | Output tokens/s | Largest A gap ms | B first token ms | Total ms | Rounds | Mixed rounds |
+|---|---:|---:|---:|---:|---:|---:|
+| Phase 12 | 2.94 | 1553.74 | 1070.23 | 3747.62 | 8 | 0 |
+| Chunk 16, budget 17 | 2.12 | 857.04 | 2998.03 | 5192.24 | 9 | 6 |
+| Chunk 32, budget 33 | 3.77 | 608.06 | 1708.01 | 2921.00 | 8 | 3 |
+
+Each cell is a median. The A gap measures the longest interval between visible A events in a trial, starting at first sampling and then using step returns. B first-token time runs from submission to sampling. Throughput counts eleven output tokens. The 32-token configuration improved streaming continuity and throughput here while delaying B. Smaller chunks required more rounds. This short CPU experiment cannot establish a universal optimum.
+
+Dense packed attention still computes N times K scores per head, including masked cross-request entries. A query budget alone cannot bound history memory or wall time. Native variable-length attention, GPU performance and long-context tail latency remain unverified.
+
+**Interview question.** Why skip the vocabulary projection for partial prompts? Every layer must store KV for future queries, but the next prompt token is already known. Only the final prompt position needs a distribution to start generation.
+
+Verification passed with 102 Python tests and the standalone C++ allocator. Run `.\.venv\Scripts\python.exe -m pytest -q` and `.\build\test_block_allocator.exe`.

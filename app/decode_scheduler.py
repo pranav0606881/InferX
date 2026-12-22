@@ -103,9 +103,7 @@ class DecodeScheduler(AbstractContextManager):
         for key in list(self.pending):
             self.cancel(key)
 
-    @torch.inference_mode()
-    def step(self):
-        """Return (request ID, token ID) events in service order."""
+    def _admit(self):
         while self.waiting and len(self.active) < self.max_active:
             state = self.waiting[0]
             if self.reserved + state.blocks > self.capacity:
@@ -115,6 +113,10 @@ class DecodeScheduler(AbstractContextManager):
             self.reserved += state.blocks
             state.admitted = self.clock()
 
+    @torch.inference_mode()
+    def step(self):
+        """Return (request ID, token ID) events in service order."""
+        self._admit()
         events = []
         active = list(self.active.values())
         # Returning requests precede newly admitted prompts.

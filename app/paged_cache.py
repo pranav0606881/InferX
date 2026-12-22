@@ -86,3 +86,20 @@ class DecodeBatch:
             target.index_copy_(0, self.destinations, source.squeeze(2))
         # [2, B, T, Hkv, D] -> [2, B, Hkv, T, D]
         return data[:, self.slots].transpose(2, 3).unbind(0)
+
+
+class PackedBatch:
+    """Flatten request histories in the same order as the packed queries."""
+
+    def __init__(self, caches, counts):
+        self.pool = caches[0].pool
+        histories = [c.reserve(c.length + n) for c, n in zip(caches, counts)]
+        self.slots = torch.cat(histories)
+        self.destinations = torch.cat([h[-n:] for h, n in zip(histories, counts)])
+
+    def write_layer(self, layer, slots, k, v):
+        data = self.pool.storage[layer]
+        for target, source in zip(data, (k, v)):
+            target.index_copy_(0, self.destinations, source[0].transpose(0, 1))
+        history = data.index_select(1, self.slots).transpose(1, 2)
+        return history[:1], history[1:]

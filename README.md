@@ -1,5 +1,16 @@
 # InferX
 
+**Phase 12.5 complete.** [TokenScheduler](app/token_scheduler.py) splits prompts into chunks and packs them with ongoing decode work under a per-round query budget. Use this scheduler explicitly for mixed work. The Phase 11 and 12 paths remain available. [Worked example and measurements](docs/walkthrough.md#21-phase-125-mixed-batching) · [Tests](tests/test_token_scheduler.py)
+
+On the local Qwen late-arrival test, a chunk cap of 32 and budget of 33 reduced the longest streaming gap from 1,554 to 608 ms. The arriving prompt waited 1,708 ms for its first token, up from 1,070 ms.
+
+```powershell
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+.\.venv\Scripts\python.exe -m experiments.benchmark_mixed
+```
+
 **Phase 12 complete.** The [scheduler](app/decode_scheduler.py) batches returning rows in one [forward](app/transformer.py) with individual positions and masked KV histories. Prefill stays separate. On the local Qwen burst, Phase 12 reached 7.65 tokens/s versus 6.68 for Phase 11 with four threads. Default settings reversed the result (1.06 versus 2.63). [Trace, measurements and limitations](docs/walkthrough.md#20-phase-12-continuous-batching) · [Tests](tests/test_decode_scheduler.py)
 
 ```powershell
@@ -241,6 +252,7 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 10 | Prefix reuse | Shared ownership, cleanup, eviction and suffix parity verified |
 | 11 | Request scheduling | Interleaved generation, KV reservations, cleanup and latency verified |
 | 12 | Continuous batching | Variable histories, batched decode, dynamic membership and sampling parity verified |
+| 12.5 | Mixed batching | Chunked prefill, token budgets, packed attention and late-arrival performance verified |
 | 13 | Python and C++ integration | Benchmark a candidate hot path including binding overhead before adopting it |
 | 14–15 | API compatibility, streaming, cancellation and backpressure | Test concurrent clients, overload behavior, disconnects and resource cleanup |
 | 16–17 | Quantization, Intel GPU and NPU feasibility | Compare supported configurations with CPU on quality, latency and memory |
