@@ -1,10 +1,10 @@
 # InferX
 
-**Phase 14 — Local HTTP serving.** [Walkthrough](docs/walkthrough.md#23-phase-14-http-serving) · [Routes](app/main.py) · [Engine](app/engine.py) · [Tests](tests/test_api.py)
+**Phase 15 — Streaming, cancellation and backpressure.** [Walkthrough](docs/walkthrough.md#24-phase-15-streaming-and-cancellation) · [Routes](app/main.py) · [Engine](app/engine.py) · [Tests](tests/test_api.py) · [HTTP verification](experiments/smoke_api.py)
 
-One FastAPI process loads Qwen2.5-0.5B-Instruct once. InferX schedules up to two active sequences on CPU FP32. The API supports a non-streaming subset of OpenAI text and chat completions. Keep it on localhost. It has no authentication or queue limit.
+One FastAPI process loads Qwen2.5-0.5B-Instruct once on CPU FP32. Both OpenAI-style completion routes support JSON or server-sent events (SSE). The scheduler runs up to two sequences and the engine holds eight waiting jobs. Keep it on localhost. There is no authentication or raw request size limit.
 
-### Run Phase 14 on Windows
+### Run Phase 15 on Windows
 
 Install dependencies with ` .\.venv\Scripts\python.exe -m pip install -r requirements.txt` before going offline. With the weights already cached, run these commands from the repository root.
 
@@ -27,13 +27,25 @@ $reply.choices[0].text
 $reply.usage
 $chat = @{model=$model; messages=@(@{role="user"; content="What is 2 + 2?"}); temperature=0; max_tokens=4}
 (Invoke-RestMethod "$base/v1/chat/completions" -Method Post -ContentType application/json -Body ($chat | ConvertTo-Json -Depth 5)).choices[0].message.content
+
+# Stream both replies. Pass JSON through stdin to preserve quotes on Windows.
+$body.stream = $true
+$chat.stream = $true
+$body | ConvertTo-Json -Compress | curl.exe -sS -N -H "Content-Type: application/json" --data-binary "@-" "$base/v1/completions"
+$chat | ConvertTo-Json -Depth 5 -Compress | curl.exe -sS -N -H "Content-Type: application/json" --data-binary "@-" "$base/v1/chat/completions"
 ```
+
+Read `choices[0].text` for text or `choices[0].delta.content` for chat. Check for an error before reading choices. A successful stream ends with a finish reason and `[DONE]`. To try cancellation, raise `$body.max_tokens` to 128 and press Ctrl+C in the client during generation.
+
+**Why bound both queues?** A full waiting queue returns HTTP 503 with Retry-After. A stalled client can also fill its own eight-item output queue. The engine aborts that job and reports `slow_consumer` if the connection is still writable. Other sequences can continue. Disconnects release queued work immediately and active KV memory at a safe scheduler boundary.
+
+**Phase 15 verification.** Concurrent offline SSE text and chat matched JSON and dense cached inference on eight IDs. A forced overload returned 503. Closing a live stream left the queued chat intact and all 256 blocks free after completion. See the walkthrough for measurements and limits.
 
 Stop with Ctrl+C. In the first shell run ` .\.venv\Scripts\python.exe -m experiments.smoke_api` for an isolated HTTP parity check and ` .\.venv\Scripts\python.exe -m pytest -q` for the suite. See Phase 13 below for the optional DLL setup.
 
 **Interview question — Why share one scheduler?** A single owner can pack multiple clients into one forward and prevent simultaneous writes to the same KV allocator. A separate Uvicorn worker would load another copy of the weights.
 
-**Verified locally.** 127 tests passed with the native DLL available. Two concurrent offline HTTP calls matched dense cached generation on all eight output IDs. The five-token France prompt returned `" Paris. It is"`. The 37-token formatted chat returned `"2 + 2"` at the four-token limit. All 256 cache blocks were free afterward.
+**[Phase 14 baseline](docs/walkthrough.md#23-phase-14-http-serving).** 127 tests passed with the native DLL available. Two concurrent offline HTTP calls matched dense cached generation on all eight output IDs. The five-token France prompt returned `" Paris. It is"`. The 37-token formatted chat returned `"2 + 2"` at the four-token limit. All 256 cache blocks were free afterward.
 
 **Phase 13 complete.** [Profiling, math and results](docs/walkthrough.md#22-phase-13-python-and-c-integration) · [Python binding](app/rmsnorm.py) · [C++ kernel](cpp/rms.cpp) · [Tests](tests/test_native_rms.py)
 
@@ -317,7 +329,7 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 12.5 | Mixed batching | Chunked prefill, token budgets, packed attention and late-arrival performance verified |
 | 13 | Python and C++ integration | Profiled mixed inference and verified opt-in C++ RMSNorm parity and overhead |
 | 14 | API compatibility and serving | Text and chat completions, validation, concurrent requests and offline HTTP parity |
-| 15 | Streaming, cancellation and backpressure | Test overload behavior, disconnects and resource cleanup |
+| 15 | Streaming, cancellation and backpressure | Verified SSE parity, overload, disconnects, shutdown and KV reclamation |
 | 16–17 | Quantization, Intel GPU and NPU feasibility | Compare supported configurations with CPU on quality, latency and memory |
 | 18–19 | Metrics and Next.js dashboard | Display live queue depth, time to first token, output token rate and tail latency |
 | 20–22 | Benchmarking, deployment, CI and final review | Reproduce the service and tests from a clean checkout and publish measured trade-offs |

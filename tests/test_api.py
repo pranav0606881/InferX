@@ -26,7 +26,7 @@ class Tokenizer:
 
     def decode(self, ids, skip_special_tokens):
         assert skip_special_tokens
-        return str(ids)
+        return "".join(chr(65 + i) for i in ids)
 
 
 @pytest.fixture
@@ -61,7 +61,7 @@ def test_routes(client):
 @pytest.mark.parametrize("change", [
     dict(prompt="  "), dict(prompt=["hi"]), dict(max_tokens=True), dict(max_tokens=0),
     dict(max_tokens=7), dict(temperature=2.1), dict(top_p=0), dict(top_k=-1),
-    dict(seed=-1), dict(stream=True), dict(n=2), dict(stop="!"), dict(max_tokens="1"),
+    dict(seed=-1), dict(stream="true"), dict(n=2), dict(stop="!"), dict(max_tokens="1"),
 ])
 def test_invalid(client, change):
     response = client.post(URL, json=BODY | change)
@@ -104,3 +104,124 @@ def test_unavailable(monkeypatch):
     with TestClient(app) as http:
         assert http.get("/health").status_code == 503
         assert http.post(URL, json=BODY).status_code == 503
+
+
+@pytest.mark.parametrize("path", [URL, CHAT])
+@pytest.mark.parametrize("stop", [True, False])
+def test_stream(client, path, stop):
+    import json
+
+    body = BODY.copy()
+    if path == CHAT:
+        body["messages"] = [dict(role="user", content=body.pop("prompt"))]
+    if stop:
+        app.state.engine.scheduler.eos = set(range(32))
+    expected = client.post(path, json=body).json()["choices"][0]
+    response = client.post(path, json=body | dict(stream=True))
+    assert response.headers["content-type"].startswith("text/event-stream")
+    frames = response.text.split("\n\n")
+    assert frames[-2:] == ["data: [DONE]", ""]
+    chunks = [json.loads(f.removeprefix("data: ")) for f in frames[:-2]]
+    assert len({(c["id"], c["created"], c["object"]) for c in chunks}) == 1
+    choices = [c["choices"][0] for c in chunks]
+    assert choices[-1]["finish_reason"] == ("stop" if stop else "length")
+    assert all(c["finish_reason"] is None for c in choices[:-1])
+    if path == CHAT:
+        assert chunks[0]["object"] == "chat.completion.chunk"
+        assert choices[0]["delta"]["role"] == "assistant" and choices[-1]["delta"] == {}
+        assert "".join(c["delta"].get("content", "") for c in choices) == expected["message"]["content"]
+    else:
+        assert chunks[0]["object"] == "text_completion"
+        assert "".join(c["text"] for c in choices) == expected["text"]
+
+
+def test_stream_errors(client, monkeypatch):
+    body = BODY | dict(stream=True)
+    assert client.post(URL, json=body | dict(max_tokens=7)).status_code == 400
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise RuntimeError("private detail")
+
+        patch.setattr("app.token_scheduler.batched_decode_logits", fail)
+        response = client.post(URL, json=body)
+        assert response.status_code == 200 and "inference_error" in response.text
+        assert "private detail" not in response.text and response.text.endswith("data: [DONE]\n\n")
+    assert client.post(URL, json=body).status_code == 200
+
+
+def test_fragment(client, monkeypatch):
+    tok = app.state.engine.tokenizer
+    monkeypatch.setattr(tok, "decode", lambda ids, **kw: ["\ufffd", "\u732b", "\u732b!"][len(ids)-1])
+    text = client.post(URL, json=BODY | dict(stream=True)).text
+    assert "\\ufffd" not in text and "\\u732b" in text
+
+
+def test_limits_and_shutdown(model):
+    import asyncio
+    from app.engine import Overloaded, SlowConsumer, Unavailable
+    from app.schemas import CompletionRequest
+
+    async def exercise():
+        engine = Engine(model, Tokenizer(), waiting=2, buffer=1)
+        engine.scheduler.eos = set()
+        body = CompletionRequest(**BODY, stream=True)
+        async with engine.serving():
+            async with engine.submit("a", body) as slow, engine.submit("b", body) as fast:
+                with pytest.raises(Overloaded):
+                    await engine.generate("c", body)
+                while isinstance(await fast.read(), str):
+                    pass
+                with pytest.raises(SlowConsumer):
+                    await slow.read()
+            async with engine.submit("cancelled", body):
+                pass
+            assert not engine.queue
+            task = asyncio.create_task(engine.generate("shutdown", body))
+            await asyncio.sleep(0)
+        with pytest.raises(Unavailable):
+            await task
+        with pytest.raises(Unavailable):
+            await engine.generate("closed", body)
+        assert not engine.scheduler.pending and engine.scheduler.pool.available == 256
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_cancel_during_forward(model, shutdown):
+    import asyncio
+    from threading import Event
+    from app.engine import Unavailable
+    from app.schemas import CompletionRequest
+
+    async def exercise():
+        engine = Engine(model, Tokenizer())
+        scheduler = engine.scheduler
+        scheduler.eos = set()
+        step = scheduler.step
+        entered, release = Event(), Event()
+
+        def hold():
+            step()
+            entered.set()
+            assert release.wait(10)
+
+        scheduler.step = hold
+        async with engine.serving():
+            task = asyncio.create_task(engine.generate("active", CompletionRequest(**BODY)))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                if not shutdown:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                assert scheduler.reserved == 1 and scheduler.pool.available == 255
+            finally:
+                release.set()
+        if shutdown:
+            with pytest.raises(Unavailable):
+                await task
+        assert scheduler.closed and not scheduler.pending
+        assert scheduler.reserved == 0 and scheduler.pool.available == 256
+
+    asyncio.run(exercise())

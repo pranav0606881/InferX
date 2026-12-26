@@ -1,14 +1,16 @@
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager
 from time import time
 from uuid import uuid4
 
+import anyio
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from .engine import Engine, InvalidPrompt
+from .engine import Engine, InvalidPrompt, Overloaded, SlowConsumer, Unavailable
 from .model_loader import ModelLoader
 from .schemas import ChatRequest, CompletionRequest, GenerateRequest, GenerateResponse
 
@@ -63,50 +65,134 @@ async def models():
         dict(id=MODEL, object="model", created=0, owned_by="local")]}
 
 
-async def complete(body):
-    legacy = isinstance(body, GenerateRequest)
-    chat = isinstance(body, ChatRequest)
-    if not legacy:
-        if body.model != MODEL:
-            return error(404, "Unknown model", "model", "model_not_found")
-        if body.stream:
-            return error(400, "Streaming is unsupported", "stream", "unsupported")
-    engine = app.state.engine
-    if engine is None:
-        return error(503, "Model unavailable", code="unavailable")
-    key = ("chatcmpl-" if chat else "cmpl-") + uuid4().hex
-    created = int(time())
-    try:
-        result = await engine.generate(key, body)
-    except InvalidPrompt as exc:
+def failure(exc, chat, key):
+    if isinstance(exc, InvalidPrompt):
         return error(400, str(exc), "messages" if chat else "prompt", "context_length_exceeded")
-    except Exception:
-        log.exception("Inference failed for %s", key)
-        return error(500, "Inference failed", code="inference_error")
-    if legacy:
-        return GenerateResponse(text=result.text)
+    if isinstance(exc, (Overloaded, SlowConsumer, Unavailable)):
+        code = {Overloaded: "overloaded", SlowConsumer: "slow_consumer",
+                Unavailable: "unavailable"}[type(exc)]
+        response = error(503, "Generation unavailable", code=code)
+        response.headers["Retry-After"] = "1"
+        return response
+    log.exception("Inference failed for %s", key)
+    return error(500, "Inference failed", code="inference_error")
+
+
+async def events(job, first, meta, chat):
+    def chunk(text="", finish=None, role=False):
+        choice = dict(index=0, finish_reason=finish, logprobs=None)
+        if chat:
+            choice["delta"] = ({} if finish else {"role": "assistant", "content": ""}
+                               if role else {"content": text})
+        else:
+            choice["text"] = text
+        return "data: " + json.dumps(dict(**meta, choices=[choice])) + "\n\n"
+
+    if chat:
+        yield chunk(role=True)
+    emitted = ""
+    item = first
+    try:
+        while isinstance(item, str):
+            emitted += item
+            yield chunk(item)
+            item = await job.read()
+        if not item.text.startswith(emitted):
+            raise ValueError("Unstable final text")
+        if len(item.text) > len(emitted):
+            yield chunk(item.text[len(emitted):])
+        yield chunk(finish=item.finish)
+    except Exception as exc:
+        yield "data: " + failure(exc, chat, meta["id"]).body.decode() + "\n\n"
+    yield "data: [DONE]\n\n"
+
+
+class CompletionResponse(Response):
+    """Watch disconnects from queue admission through the last socket write."""
+
+    def __init__(self, engine, body):
+        super().__init__()
+        self.engine = engine
+        self.request_body = body
+
+    async def __call__(self, scope, receive, send):
+        async with anyio.create_task_group() as group:
+            async def watch():
+                while (await receive())["type"] != "http.disconnect":
+                    pass
+                group.cancel_scope.cancel()
+
+            group.start_soon(watch)
+            try:
+                await self.respond(scope, receive, send)
+            except OSError:
+                # Socket closed before the disconnect notification.
+                pass
+            finally:
+                group.cancel_scope.cancel()
+
+    async def respond(self, scope, receive, send):
+        body = self.request_body
+        chat = isinstance(body, ChatRequest)
+        key = ("chatcmpl-" if chat else "cmpl-") + uuid4().hex
+        meta = dict(id=key, created=int(time()), model=MODEL,
+                    object="chat.completion" if chat else "text_completion")
+        started = False
+        try:
+            if getattr(body, "stream", False):
+                async with self.engine.submit(key, body) as job:
+                    first = await job.read()
+                    if chat:
+                        meta["object"] += ".chunk"
+                    stream = StreamingResponse(events(job, first, meta, chat),
+                                               media_type="text/event-stream",
+                                               headers={"Cache-Control": "no-cache",
+                                                        "X-Accel-Buffering": "no"})
+                    started = True
+                    await stream.stream_response(send)
+                    return
+            result = await self.engine.generate(key, body)
+            response = JSONResponse(payload(body, result, meta, chat))
+        except Exception as exc:
+            if started:
+                raise
+            response = failure(exc, chat, key)
+        await response(scope, receive, send)
+
+
+def payload(body, result, meta, chat):
+    if isinstance(body, GenerateRequest):
+        return GenerateResponse(text=result.text).model_dump()
     choice = dict(index=0, finish_reason=result.finish, logprobs=None)
     if chat:
         choice["message"] = dict(role="assistant", content=result.text)
     else:
         choice["text"] = result.text
     count = len(result.ids)
-    return dict(id=key, created=created, model=MODEL, choices=[choice],
-                object="chat.completion" if chat else "text_completion",
+    return dict(**meta, choices=[choice],
                 usage=dict(prompt_tokens=result.prompt_tokens, completion_tokens=count,
                            total_tokens=result.prompt_tokens + count))
 
 
+def complete(body):
+    if not isinstance(body, GenerateRequest) and body.model != MODEL:
+        return error(404, "Unknown model", "model", "model_not_found")
+    engine = app.state.engine
+    if engine is None:
+        return error(503, "Model unavailable", code="unavailable")
+    return CompletionResponse(engine, body)
+
+
 @app.post("/generate", response_model=GenerateResponse)
 async def generate(body: GenerateRequest):
-    return await complete(body)
+    return complete(body)
 
 
 @app.post("/v1/completions")
 async def completions(body: CompletionRequest):
-    return await complete(body)
+    return complete(body)
 
 
 @app.post("/v1/chat/completions")
 async def chat_completions(body: ChatRequest):
-    return await complete(body)
+    return complete(body)

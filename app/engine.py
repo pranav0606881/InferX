@@ -1,4 +1,4 @@
-"""One event-loop owner per scheduler. Only the forward runs off-loop."""
+"""One event-loop owner per scheduler. Submission and forward run off-loop."""
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -25,15 +25,68 @@ class Result:
     finish: str
 
 
+class Overloaded(Exception):
+    pass
+
+
+class SlowConsumer(Exception):
+    pass
+
+
+class Unavailable(Exception):
+    pass
+
+
+class Job:
+    def __init__(self, request, capacity, stream):
+        self.stream = stream
+        self.request = request
+        self.output = asyncio.Queue(capacity)
+        self.cancelled = False
+        self.sent = ""
+
+    async def read(self):
+        item = await self.output.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def fail(self, exc):
+        while not self.output.empty():
+            self.output.get_nowait()
+        self.output.put_nowait(exc)
+
+    def publish(self, tokenizer, state, length):
+        ids = state.generated_ids
+        if state.reason:
+            text = tokenizer.decode(ids, skip_special_tokens=True)
+            finish = "stop" if state.reason == "eos" else "length"
+            self.output.put_nowait(Result(text, length, ids, finish))
+        elif ids and self.stream:
+            # Qwen byte fragments can end inside a UTF-8 character.
+            text = tokenizer.decode(ids, skip_special_tokens=True).rstrip("\ufffd")
+            if not text.startswith(self.sent):
+                raise ValueError("Unstable decoded prefix")
+            if text != self.sent:
+                self.output.put_nowait(text[len(self.sent):])
+                self.sent = text
+
+
 class Engine:
-    def __init__(self, model, tokenizer):
+    def __init__(self, model, tokenizer, *, waiting=8, buffer=8):
         self.tokenizer = tokenizer
 
         pool = PagedPool(model, 256)
         self.context = min(2048, model.config.max_position_embeddings)
         self.scheduler = TokenScheduler(pool, 2, stop_ids(model),
                                         token_budget=64, chunk_size=32)
-        self.queue = asyncio.Queue()
+        if waiting < 1 or buffer < 1:
+            raise ValueError("Queue sizes must be positive")
+        self.waiting = waiting
+        self.buffer = buffer
+        self.queue = {}
+        self.wake = asyncio.Event()
+        self.running = False
 
     @classmethod
     def load(cls):
@@ -45,17 +98,37 @@ class Engine:
     @asynccontextmanager
     async def serving(self):
         with self.scheduler:
+            self.running = True
             worker = asyncio.create_task(self._run())
             try:
                 yield self
             finally:
-                await self.queue.put(None)
-                await worker
+                self.running = False
+                self.wake.set()
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    await worker
+                    raise
+
+    @asynccontextmanager
+    async def submit(self, key, request, *, stream=True):
+        if not self.running:
+            raise Unavailable()
+        if len(self.queue) >= self.waiting:
+            raise Overloaded()
+        job = Job(request, self.buffer, stream)
+        self.queue[key] = job
+        self.wake.set()
+        try:
+            yield job
+        finally:
+            self.queue.pop(key, None)
+            job.cancelled = True
 
     async def generate(self, key, request):
-        future = asyncio.get_running_loop().create_future()
-        await self.queue.put((key, request, future))
-        return await asyncio.shield(future)
+        async with self.submit(key, request, stream=False) as job:
+            return await job.read()
 
     def _submit(self, key, request):
         chat = isinstance(request, ChatRequest)
@@ -75,40 +148,56 @@ class Engine:
 
     async def _run(self):
         live = {}
-        closing = False
-        while live or not closing:
-            # Bound admission work per round so arrivals cannot starve decode.
-            while len(live) < self.scheduler.max_active and not closing:
-                if live and self.queue.empty():
+        def retire(key, error=None):
+            job, _, _ = live.pop(key)
+            if key in self.scheduler.pending:
+                self.scheduler.cancel(key)
+            if error is not None:
+                job.fail(error)
+
+        while self.running:
+            if not live and not self.queue:
+                self.wake.clear()
+                await self.wake.wait()
+                continue
+            # Bound admission attempts even under repeated invalid submissions.
+            for _ in range(self.scheduler.max_active - len(live)):
+                if not self.running or not self.queue:
                     break
-                item = await self.queue.get()
-                if item is None:
-                    closing = True
-                    break
-                key, request, future = item
+                key = next(iter(self.queue))
+                job = self.queue.pop(key)
                 try:
-                    state, length = await asyncio.to_thread(self._submit, key, request)
-                    live[key] = state, length, future
+                    state, length = await asyncio.to_thread(self._submit, key, job.request)
+                    live[key] = job, state, length
                 except Exception as exc:
-                    future.set_exception(exc)
-            if not live:
+                    job.fail(exc)
+            for key, (job, _, _) in list(live.items()):
+                if job.cancelled:
+                    retire(key)
+            if not live or not self.running:
                 continue
             try:
                 await asyncio.to_thread(self.scheduler.step)
             except Exception as exc:
-                for key, (_, _, future) in live.items():
-                    if key in self.scheduler.pending:
-                        self.scheduler.cancel(key)
-                    future.set_exception(exc)
-                live.clear()
+                for key in list(live):
+                    retire(key, exc)
                 continue
-            for key, (state, length, future) in list(live.items()):
-                if state.reason is None:
+            for key, (job, state, length) in list(live.items()):
+                if job.cancelled:
+                    retire(key)
                     continue
-                del live[key]
                 try:
-                    text = self.tokenizer.decode(state.generated_ids, skip_special_tokens=True)
-                    finish = "stop" if state.reason == "eos" else "length"
-                    future.set_result(Result(text, length, state.generated_ids, finish))
+                    job.publish(self.tokenizer, state, length)
+                except asyncio.QueueFull:
+                    retire(key, SlowConsumer())
                 except Exception as exc:
-                    future.set_exception(exc)
+                    retire(key, exc)
+                else:
+                    if state.reason:
+                        retire(key)
+
+        for key in list(live):
+            retire(key, Unavailable())
+        for job in self.queue.values():
+            job.fail(Unavailable())
+        self.queue.clear()

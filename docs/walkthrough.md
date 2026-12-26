@@ -1,5 +1,7 @@
 # InferX · Code walkthrough
 
+[Phase 15 streaming and cancellation](#24-phase-15-streaming-and-cancellation)
+
 [Phase 14 HTTP serving](#23-phase-14-http-serving)
 
 [Phase 13 Python and C++ integration](#22-phase-13-python-and-c-integration)
@@ -1244,9 +1246,11 @@ Total milliseconds in trial order, rounded to integers, were 2452, 2408, 2302, 2
 
 ## 23. Phase 14 HTTP serving
 
+This section describes the Phase 14 baseline at `fcc4c21`. Phase 15 replaces the future, streaming rejection and unbounded queue. See [current startup commands](../README.md#run-phase-15-on-windows).
+
 ### What changed and why
 
-Before this phase a successful HTTP response proved that FastAPI could parse a string. Now another program can call InferX without importing PyTorch. The client supplies JSON, the server owns model weights and temporary attention memory, and the response contains only the continuation. Read [the Windows commands](../README.md#run-phase-14-on-windows) first. The [HTTP smoke test](../experiments/smoke_api.py) starts its own server on a free loopback port.
+Before this phase a successful HTTP response proved that FastAPI could parse a string. Now another program can call InferX without importing PyTorch. The client supplies JSON, the server owns model weights and temporary attention memory, and the response contains only the continuation. The [HTTP smoke test](../experiments/smoke_api.py) starts its own server on a free loopback port.
 
 ### Follow one request from the socket to a token
 
@@ -1372,3 +1376,104 @@ The smoke test used offline Qwen on CPU FP32 with four OpenMP and MKL threads. T
 **Why distinguish 400 from 503?** The client can correct an invalid token budget. A valid request sent to an unloaded model requires the service to recover.
 
 **Can a seed guarantee identical answers on every device?** It controls draws. Numerical differences in logits or changes to sampling algorithms can still change the selected IDs.
+
+## 24. Phase 15 streaming and cancellation
+
+### From one tensor to one visible fragment
+
+[Run the server and both curl clients](../README.md#run-phase-15-on-windows). Start with the France prompt, temperature zero, max_tokens four and stream true. Leave stream out for the Phase 14 JSON shape, including usage. The legacy /generate route still accepts only its original fields.
+
+1. FastAPI validates the body. [CompletionResponse](../app/main.py#L110) runs a disconnect listener alongside generation. After the body has been read, the server can signal http.disconnect even while the response is waiting for its first token.
+2. [Engine.submit](../app/engine.py#L115) inserts an ID and job into a FIFO dictionary and wakes the worker. A dictionary lets a departing client remove its own waiting job directly. Only the event loop edits this dictionary. No await separates the capacity check from insertion.
+3. [The worker](../app/engine.py#L149) admits up to two sequences. The tokenizer produces five integer indices in a [1, 5] tensor. The embedding matrix maps each index to 896 numbers. Attention caches keys and values for those five positions. The last hidden vector h gives scores z = W h, one per vocabulary entry. In simplified PyTorch, for one ready row, selection looks like this.
+
+```python
+# logits has shape [ready_rows, vocabulary_size]
+next_id = logits[0].argmax().item()  # scalar tensor to Python integer
+next_input = torch.tensor([[next_id]], dtype=torch.long)
+```
+
+4. The first selected ID was 12095. It decodes to " Paris" including its space. The next forward takes that single ID with the prior KV history. ID 13 adds a period. The last two IDs add " It" and " is". Neither the tensor math nor sampling depends on HTTP framing.
+5. [Job.publish](../app/engine.py#L59) decodes the generated prefix, skips special tokens and holds trailing Unicode replacement characters until more bytes arrive. If decoding two successive prefixes gives " Paris" and " Paris.", only "." is new. A partial prefill may yield nothing. At completion the full decode supplies the remaining suffix, including any final replacement character. A changed previously emitted prefix is an error. Repeated decoding costs up to 1 + ... + G = G(G+1)/2 token visits for G generated IDs. An incremental byte decoder could reduce this work but would need tokenizer-specific tests.
+6. [The SSE formatter](../app/main.py#L81) writes UTF-8 data lines separated by blank lines. The first output is awaited before committing HTTP 200 so prompt errors still get a JSON status. Each JSON chunk repeats its request ID, model, creation time and object. Text uses text_completion. Chat uses chat.completion.chunk and begins with the assistant role. The examples below omit shared metadata, index and logprobs. They illustrate the end of the text stream.
+
+```text
+data: {"choices":[{"text":" is","finish_reason":null}]}
+
+data: {"choices":[{"text":"","finish_reason":"length"}]}
+
+data: [DONE]
+
+```
+
+For chat, concatenate delta.content when present. The last delta is empty. An EOS token yields stop and the generation cap yields length. A transport read can contain multiple frames or part of one. This client reads lines because InferX writes each event on one data line. Run it with the local server up.
+
+```python
+import json
+from urllib.request import Request, urlopen
+
+body = dict(model="Qwen/Qwen2.5-0.5B-Instruct", stream=True, temperature=0,
+            max_tokens=4, messages=[dict(role="user", content="What is 2 + 2?")])
+req = Request("http://127.0.0.1:8000/v1/chat/completions",
+              json.dumps(body).encode(), {"Content-Type": "application/json"})
+with urlopen(req, timeout=120) as response:
+    for line in response:
+        if line.strip() == b"data: [DONE]":
+            break
+        if line.startswith(b"data: "):
+            event = json.loads(line[6:])
+            if "error" in event:
+                raise RuntimeError(event["error"])
+            print(event["choices"][0]["delta"].get("content", ""), end="", flush=True)
+    else:
+        raise EOFError("Stream ended early")
+```
+
+### Ownership, capacity and failure paths
+
+| Situation | Client observation | Worker behavior |
+|---|---|---|
+| Eight waiting slots occupied | 503 overloaded with Retry-After 1 | No tokenization or KV allocation for the rejected job |
+| Invalid context | 400 context_length_exceeded | Reject before scheduler submission |
+| Client leaves while queued | Connection ends | Remove its dictionary entry |
+| Client leaves during a forward | Connection ends | Finish the in-flight call, discard output and cancel any remaining state |
+| Output queue already holds eight items | slow_consumer error if writable | Discard buffered items, signal failure and retire that sequence |
+| Shared forward fails | Generic 500 before headers or SSE error after headers | Fail affected work and release outstanding reservations |
+| Engine context exits | Unfinished readers receive unavailable | Stop admission, wake the worker, await in-flight work and close the scheduler |
+
+After headers, an error frame and [DONE] end a writable stream without a successful finish reason. A broken socket may deliver neither. Retrying after partial output can duplicate text. The server has no replay cursor. The engine bounds jobs and output items. Socket buffers, already parsed HTTP bodies and connections are separate resources. A slow network may be absorbed by OS buffering before the queue fills. The limits are initial choices, not tuned capacity estimates.
+
+The ownership invariant is that no handler calls scheduler.cancel while a thread may still be writing KV. The handler marks cancellation in a finally block. The worker awaits the thread before checking the flag. [DecodeScheduler._retire](../app/decode_scheduler.py#L87) removes the reservation and closes the cache scope. For five prompt tokens and a limit of four, ceil((5 + 4 - 1) / 16) = 1 block. For the disconnect test the limit is 64 so the reservation is five blocks. Physical blocks are allocated as positions are written. Returning a block to the pool makes it reusable within the process. Process memory need not fall.
+
+### Reproduce the checks
+
+```powershell
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m experiments.smoke_api
+```
+
+The full suite passed 136 tests in 22.03 seconds with the native DLL available. [API tests](../tests/test_api.py) use tiny Qwen weights. A one-item queue forces a slow reader to fail alongside a healthy reader. A held forward verifies that the block stays owned until the worker returns during cancellation and shutdown.
+
+[Loopback HTTP verification](../experiments/smoke_api.py) used cached Qwen2.5-0.5B-Instruct on CPU FP32 with four OpenMP and MKL threads. The server ran concurrent text and chat calls in each mode. The test recorded scheduler selections and compared both modes with dense cached generation. One run measured these client times from request construction.
+
+| Request | Prompt tokens | Generated IDs | Joined output | First SSE frame | Through DONE |
+|---|---:|---|---|---:|---:|
+| France | 5 | 12095, 13, 1084, 374 | " Paris. It is" | 644 ms | 1387 ms |
+| Arithmetic chat | 37 | 17, 488, 220, 17 | "2 + 2" | 915 ms | 1506 ms |
+
+The first chat frame carries the role. These are single-run observations, not a latency distribution. Four tokens truncate the math reply. Parity tests agreement between paths sharing model code, not answer quality.
+
+A test-only gate held the second forward. With one waiting slot occupied by chat, another stream got 503. The client closed after reading the first text frame. Two IDs were generated out of a possible 64. The waiting chat matched its original reply, reservations and pending work returned to zero and all 256 blocks were free. The test exercises an actual socket close. Deterministic slow-reader testing happens at the engine queue. Proxy buffering, sustained production load, full SDK compatibility and streamed usage are unverified or outside this subset.
+
+### Interview practice
+
+**Why avoid awaiting a full output queue?** One worker advances both rows. Blocking that worker on one client also delays every other row. A bounded nonblocking write trades the stalled stream for continued progress.
+
+**Why wait for a forward to finish after cancellation?** A running thread still has references to KV storage. Reusing its block too soon could let it overwrite another request's keys and values.
+
+**Does streaming reduce the number of matrix multiplications?** For the same completed token sequence the work is essentially unchanged. Streaming lets the caller read earlier, and cancellation can avoid future forwards.
+
+**Why measure IDs and text separately?** Byte fragments and special tokens break a one-to-one correspondence. Matching IDs checks generation while matching the reconstructed string checks delivery.
