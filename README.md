@@ -1,5 +1,35 @@
 # InferX
 
+## Phase 20 — Inference performance benchmarks
+
+[Measured report](docs/benchmarks/phase20.md) · [Raw trials](docs/benchmarks/phase20.json) · [Walkthrough](docs/walkthrough.md#29-phase-20-inference-performance-benchmarks) · [Runner](experiments/benchmark_serving.py) · [Tests](tests/test_benchmark_serving.py)
+
+**Two concurrent clients gave nearly the same throughput as four, with much lower tail latency.** On the Core Ultra 7 155H, offline Qwen2.5-0.5B-Instruct CPU FP32, four PyTorch threads, five prompt IDs and four generated IDs per stream, three synchronized bursts at each width gave the following results.
+
+| Clients per burst | Completed / attempted | Output IDs/s | Client P95 to DONE |
+|---:|---:|---:|---:|
+| 1 | 3 / 3 | 6.13 | 700 ms |
+| 2 | 6 / 6 | 8.65 | 954 ms |
+| 4 | 12 / 12 | 8.68 | 1,896 ms |
+| 8 | 24 / 24 | 8.03 | 4,176 ms |
+| 12 | 30 / 36 | 7.79 | 5,547 ms |
+
+Across all eight workloads, 93 streams completed and six returned overload. Every burst released its cache blocks. The direct eight-ID comparison measured 1.55× dense KV speedup and 0.93× paged speedup relative to uncached generation. The mixed-length four-job comparison measured 1.21× throughput with two scheduler slots versus one. These small samples describe local bursts. They cannot establish sustained capacity or production P99.
+
+Run from the repository root with dependencies installed and Qwen cached. The benchmark starts and closes its own server. Run it separately from the test suite.
+
+```powershell
+$env:HF_HUB_OFFLINE="1"
+$env:OMP_NUM_THREADS="4"
+$env:MKL_NUM_THREADS="4"
+$env:INFERX_PRECISION="fp32"
+$py = ".\.venv\Scripts\python.exe"
+& $py -m experiments.benchmark_serving --repeats 3 --output build/serving.json
+& $py -m experiments.report_serving build/serving.json
+```
+
+This writes local JSON and Markdown under build. The [report generator](experiments/report_serving.py) also works on saved JSON without model weights. 158 Python tests and three dashboard unit tests passed. **Why separate overloads?** A fast rejection delivers no answer. Mixing it into completion latency rewards dropping work.
+
 ## Phase 19 — Next.js monitoring dashboard
 
 [Walkthrough and tests](docs/walkthrough.md#28-phase-19-nextjs-monitoring-dashboard) · [Dashboard](dashboard/app/page.jsx) · [Metrics proxy](dashboard/app/api/metrics/route.js) · [Live check](experiments/smoke_dashboard.py)
@@ -427,7 +457,8 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 17 | Intel GPU and NPU feasibility | Verified offline Qwen on Arc and AI Boost against FP32 and INT8 CPU controls |
 | 18 | Inference metrics | JSON snapshots, streaming, overload, disconnect and cache recovery |
 | 19 | Next.js dashboard | Verified live Qwen metrics, browser controls, failure recovery and responsive layout |
-| 20–22 | Benchmarking, deployment, CI and final review | Reproduce the service and tests from a clean checkout and publish measured trade-offs |
+| 20 | Performance benchmarking | Verified generation parity, streaming load, overload, latency, memory and metrics polling across three rounds |
+| 21–22 | Deployment, CI and final review | Reproduce the service and tests from a clean checkout and review limitations |
 
 Potential follow-ups include speculative decoding, chunked prefill, SIMD, custom kernels and distributed serving. Prioritize them when profiling identifies a specific bottleneck.
 

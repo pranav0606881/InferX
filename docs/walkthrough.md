@@ -1,5 +1,7 @@
 # InferX · Code walkthrough
 
+[Phase 20 performance benchmarks](#29-phase-20-inference-performance-benchmarks)
+
 [Phase 19 monitoring dashboard](#28-phase-19-nextjs-monitoring-dashboard)
 
 [Phase 18 live inference metrics](#27-phase-18-live-inference-metrics)
@@ -1817,3 +1819,87 @@ A repeat on the final build returned the same text and four IDs, 404.04 ms TTFT,
 **Why keep a server-side proxy?** The browser uses one origin. The proxy applies consistent validation, timeouts and cache rules. It also adds a network hop and one upstream fetch per poll.
 
 **Can you infer the cause of high latency from the chart?** A growing queue with stable throughput suggests demand exceeds current capacity. Separate queue, prefill and decode timing or traces would be needed to identify the bottleneck.
+
+## 29. Phase 20 inference performance benchmarks
+
+The dashboard tells you what is happening now. A controlled benchmark asks what changes when you alter one part of the workload. The key finding here is that two and four clients reached nearly identical throughput, yet the slowest four-client responses took about twice as long. See the [tables](benchmarks/phase20.md) and [individual observations](benchmarks/phase20.json).
+
+### Reproduce the experiment
+
+Use the [README commands](../README.md#phase-20--inference-performance-benchmarks) in PowerShell. Close unrelated heavy workloads first. The [runner](../experiments/benchmark_serving.py) uses loopback HTTP on an automatically allocated port. It runs clients, Uvicorn and the model in one process. Neither the dashboard nor a separate API instance is required.
+
+For a longer run, use the same environment and increase the number of bursts per case. Run these commands independently of the timed run when checking the code.
+
+~~~powershell
+& $py -m experiments.benchmark_serving --repeats 10 --output build/longer.json
+& $py -m experiments.report_serving build/longer.json
+& $py -m pytest -q
+Push-Location dashboard
+npm.cmd test
+Pop-Location
+~~~
+
+The [report generator](../experiments/report_serving.py) reads the JSON and writes a sibling Markdown file. Use a new filename for each comparison. Preserve the environment, prompt strings, limits and trial counts. Changing machine, model, thread count or power mode changes the experiment.
+
+### Follow one completion
+
+The client submits this JSON to POST /v1/completions.
+
+~~~json
+{"model":"Qwen/Qwen2.5-0.5B-Instruct","prompt":"The capital of France is","temperature":0,"max_tokens":4,"stream":true}
+~~~
+
+1. The server starts with offline weights. Startup timing begins immediately before starting the server thread and ends at readiness. Imports, model download and process launch are outside the interval. The first successful metrics read precedes the first generation.
+2. Client threads meet at a barrier. Releasing them together creates a burst. Each client opens a fresh connection and starts its own timer before sending the POST. Wall time for the burst includes scheduling the clients and waiting for the last response.
+3. Phase 18 records time from engine submission to the first generated ID and to successful result publication. The HTTP client records the first nonempty text frame and the SSE [DONE] marker. Text buffering and network delivery can separate these clocks. Engine samples are copied from the drained server's most recent observations. Client order and engine sample order need not match.
+4. The five-ID prompt produced “ Paris. It is”. The first generation reached an engine ID in 350.4 ms, visible text in 430.3 ms and DONE in 819.1 ms. A dense greedy reference verifies the final text and expected output count. Generated IDs come from the difference between engine counters before and after the burst. An SSE frame can carry more than one ID.
+5. HTTP 503 counts as overload only with the matching error code. A malformed stream, missing final marker, wrong text, unexpected rejection at widths up to eight, outcome mismatch, or leftover cache reservation fails the run. HTTP controls bracket each burst outside its timing interval. A successful run writes the complete raw dataset.
+
+### Direct comparisons
+
+Every mode has an excluded warmup and three measured runs. Mode order reverses between rounds. Input tokenization and pool allocation are outside timing. For each direct comparison the runner requires identical greedy IDs and a fully returned pool. These direct loops disable EOS stopping to hold the output length fixed.
+
+| Experiment | Work held constant | Change |
+|---|---|---|
+| Cache | Five prompt positions, eight greedy IDs | Recompute, dense cache or preallocated paged cache |
+| Scheduler | Four jobs with output limits 6, 2, 4 and 4, same prompt, token budget 64, chunk size 32 | One active slot or two |
+
+With prompt length P and output length G, recomputing every prefix processes G × P + G × (G − 1) / 2 input positions. Caching processes P + G − 1. The last sampled token is returned without a further forward. Here those counts are 68 and 12. Attention still reads past keys and values. Memory traffic, allocation, indexing and projection costs mean the position ratio is not a speed prediction.
+
+The uncached, dense and paged medians were 1,083.5, 697.3 and 1,167.2 ms. Dense reduced median wall time by about 35.6%. Paged took about 7.7% longer than uncached in this sample. The pool supports concurrent allocation and reuse, but extra indexing can cost time. Individual trials varied substantially. Profiling would be required to identify the cause. The scheduler completed the same 16 IDs in 2,507.1 ms versus 2,079.4 ms, a 1.21× ratio. That test changes concurrency and batch membership together.
+
+### Read the load curve
+
+The eight HTTP cases run in forward, reverse and forward order. They use ordinary EOS handling. Across 24 timed bursts, 99 attempts produced 93 completed streams, six overloads and 384 IDs. The first request and direct tests are excluded. Four clients generated 48 IDs in about 5.53 total seconds over three bursts, giving 8.68 IDs/s. Summing per-request durations would count concurrent time more than once. The dashboard's rolling ten-bucket rate answers a different question.
+
+For each timing series sort successful samples and take item ceil(p × n / 100), starting at one. At four clients there are 12 successful requests, so P95 and P99 both select item 12. At eight clients P95 selects item 23 of 24. The P95 client completion times were 954.2 ms at two clients, 1,896.4 ms at four and 4,175.5 ms at eight. Two clients are a reasonable starting point for this interactive workload. This is not a hard limit.
+
+The twelve-client bursts each admitted ten and rejected two. Two active slots plus eight waiting slots explain the observed occupancy limit for a burst that fills those slots before a departure. Arrival order and service time matter. The six rejections out of 36 attempts represent 16.7%. Latency statistics exclude rejections, while the report exposes their count alongside throughput.
+
+### Prompt length, generation length and monitoring
+
+| One client | Median first text | Median DONE |
+|---|---:|---:|
+| 5 input IDs, 4 output | 225.4 ms | 634.7 ms |
+| 69 input IDs, 4 output | 1,262.0 ms | 1,771.6 ms |
+| 5 input IDs, 8 output | 222.9 ms | 1,446.3 ms |
+
+The longer input adds 64 repetitions of “ hello” before the prompt. With a 32-position chunk limit, 69 positions need at least three prefill chunks. Longer output adds decode steps after the initial token. This synthetic input also changes content, so avoid generalizing to all prompts of that length.
+
+Four-client throughput was 8.68 IDs/s normally and 7.64 with a concurrent reader targeting one GET /metrics per second. The observed difference was −12.02% across just eight extra reads. Both paths retain instrumentation. Thread scheduling, thermal changes and trial order can contribute. This does not isolate collector overhead or measure the full Next.js dashboard.
+
+### Memory and limitations
+
+RSS rose from 244.3 MiB after imports to 2,304.9 MiB at readiness. The largest post-run sample was 2,319.0 MiB. This includes the Python runtime, clients, model, allocator and server. The KV tensor has 96 MiB of logical capacity for 4,096 positions, or 24 KiB per position and 384 KiB per 16-position block. Reclaiming a block restores capacity inside this pool. It need not reduce RSS. Because all modes share a process and an allocated pool, these readings cannot establish per-mode RAM savings or peak memory.
+
+This CPU FP32 test uses short local bursts and no sustained arrival stream, remote network, GPU or NPU. It does not measure distributed throughput, true cold disk startup or statistically stable tail latency. For a capacity study use longer independent repetitions, realistic prompt mixes, arrival rates, rejection limits and explicit latency objectives.
+
+### Verification and interview practice
+
+All 158 Python tests and three dashboard unit tests passed. [Phase 20 tests](../tests/test_benchmark_serving.py) check stream parsing, rejection accounting, cache cleanup, throughput arithmetic and exact regeneration of the published report from JSON.
+
+**Why can more clients hurt latency without improving throughput?** Once two slots are busy, extra requests mostly wait. The queue stores work without creating compute capacity.
+
+**Why measure first text separately from the first ID?** Some IDs produce no immediately displayable text. The client includes HTTP setup, serialization and receipt. The engine can only observe its internal events.
+
+**Why publish raw samples?** They make medians, tail ranks and failed requests auditable. They also reveal variation that a single speedup ratio hides.
