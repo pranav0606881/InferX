@@ -1,5 +1,7 @@
 # InferX · Code walkthrough
 
+[Phase 17 Intel GPU and NPU](#26-phase-17-intel-gpu-and-npu-feasibility) · [Phase 16 CPU INT8](#25-phase-16-weight-only-int8)
+
 [Phase 15 streaming and cancellation](#24-phase-15-streaming-and-cancellation)
 
 [Phase 14 HTTP serving](#23-phase-14-http-serving)
@@ -1550,3 +1552,88 @@ The [HTTP smoke test](../experiments/smoke_api.py) used concurrent JSON and SSE 
 **Can this increase KV capacity automatically?** No. The same FP32 pages are allocated. More blocks would require a separate pool sizing change and memory measurements.
 
 **Why test both logits and generated IDs?** Greedy decoding discards every score except the winner. Teacher forcing exposes distribution changes while keeping the input fixed.
+
+## 26. Phase 17 Intel GPU and NPU feasibility
+
+**Question.** Can the integrated Arc GPU or AI Boost neural processing unit run InferX's actual Qwen decoder? A driver listing only shows that Windows knows the hardware. [The probe](../experiments/benchmark_intel.py#L17) compiles a small graph for each named target, evaluates $x(2I)$ and checks every result against $2x$. Each target gets a turn even if the other fails. Next we compile the entire model and demand stable, finite results. The program rejects empty, mixed or mismatched execution device lists. There is no automatic CPU retry.
+
+### From PyTorch to a device graph
+
+A PyTorch module normally executes Python operations as it goes. [StaticQwen](../app/intel.py#L13) wraps the same [forward pass](../app/transformer.py#L77) used in earlier phases. OpenVINO traces tensor operations with an example, then saves a graph (XML) and constants (BIN) under ignored build/. The device compiler chooses kernels and layouts. We request FP16 weight compression at save time. That describes stored constants, with no guarantee about the arithmetic precision of every operation. This is separate from Phase 16's CPU INT8 packing.
+
+For a linear layer with $X\in\mathbb R^{16\times d}$ and $W\in\mathbb R^{m\times d}$ we still compute $XW^T+b$. Different rounding and reduction orders can perturb a close result. A static shape gives the compiler known buffer sizes and keeps the same graph across steps. Tracing warnings about Python shape checks are expected here. Changing the width requires re-exporting and retesting. Dynamic shapes and stateful KV inputs are future experiments.
+
+### Follow one request
+
+The tokenizer maps “The capital of France is” to five IDs. Here is the core idea in PyTorch, with a loaded FP32 model and tokenizer.
+
+~~~python
+from app.intel import StaticQwen, WIDTH
+import torch
+
+ids = tokenizer.encode("The capital of France is")
+x = torch.zeros((1, WIDTH), dtype=torch.int32)
+x[0, :len(ids)] = torch.tensor(ids)
+scores = StaticQwen(model)(x)               # [1, 16, vocabulary]
+next_id = scores[0, len(ids) - 1].argmax().item()
+ids.append(next_id)
+~~~
+
+The first real prediction comes from row 4 (zero-based), then row 5 after appending Paris. Why can we treat the whole input as valid? At row $i$, causal attention computes
+
+$$
+h_i=\sum_{j=0}^{i}\frac{\exp(q_i^Tk_j/\sqrt d)}
+{\sum_{k=0}^{i}\exp(q_i^Tk_k/\sqrt d)}v_j.
+$$
+
+Future filler tokens cannot influence earlier rows. Normalization and the MLP operate independently on each row, so this holds through every block. Left padding would break that reasoning. [IntelLogits](../app/intel.py#L43) crops the output before [greedy selection](../experiments/benchmark_intel.py#L31). For prompt length $p$ and $n$ generated IDs, the last input has $p+n-1$ tokens. Hence 16 inputs can predict a seventeenth token. We always generate the requested count, even across EOS.
+
+### Reproduce offline
+
+Install the optional runtime once with network access. Cache Qwen/Qwen2.5-0.5B-Instruct as in Phase 3. Run from the repository root in PowerShell with Intel drivers installed.
+
+~~~powershell
+$py = ".\.venv\Scripts\python.exe"
+& $py -m pip install openvino==2026.5.1
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+& $py -m experiments.benchmark_intel probe
+& $py -m experiments.benchmark_intel export
+foreach ($mode in "fp32","int8","GPU","NPU") {
+    & $py -m experiments.benchmark_intel $mode
+}
+& $py -m experiments.benchmark_intel GPU --once --prompt "Water freezes at" --tokens 4
+& $py -m pytest -q
+~~~
+
+Re-export if the checkpoint or forward implementation changes. The tokenizer must match the exported weights. A missing plugin or compiler error means that configuration remains unverified. Check the device list and driver, then rerun the individual mode. [Unit tests](../tests/test_intel.py) exercise padding, placement rejection and generation boundaries without requiring Intel hardware.
+
+### Offline measurements
+
+Windows, Core Ultra 7 155H, Arc driver 32.0.101.8424, AI Boost driver 32.0.100.4512, Python 3.13.14, PyTorch 2.15.0 CPU, Transformers 5.27.0 and OpenVINO 2026.5.1. Both matrix probes passed. Each benchmark ran in a fresh process, with one warmup and five timed runs of the same five-ID prompt. All four modes use 16 positions, no KV cache and host greedy selection. The two medians are independent. Timing includes input preparation through host ID selection, excluding tokenization, loading, compilation and text decoding.
+
+| Mode | First ID ms | Eight IDs ms | Warm process RSS MiB | Mean loss (nats) | Top IDs matching FP32 |
+|---|---:|---:|---:|---:|---:|
+| CPU FP32 | 180.29 | 1468.52 | 2287.36 | 3.2350 | 23/23 |
+| CPU INT8 | 20322.74 | 119189.32 | 930.61 | 3.1440 | 21/23 |
+| Arc GPU.0 | 100.08 | 751.30 | 1966.54 | 3.2292 | 22/23 |
+| AI Boost NPU.0 | 69.70 | 586.44 | 2833.97 | 3.2364 | 22/23 |
+
+All produced [12095, 13, 1084, 374, 279, 7772, 3283, 304], or “ Paris. It is the largest city in”. Both Intel targets changed prediction seven from 72030 to 4271 in the Phase 16 sentence set. The NPU delivered the shortest warm time here, about 1468.52 / 586.44 = 2.50 times as fast as the matched CPU FP32 control. This compares complete software paths. OpenVINO and PyTorch use different kernels and weight formats.
+
+The exported BIN is 942.29 MiB on disk. RSS is a single Windows process working-set sample after generation. It excludes some driver allocations and can include shared pages. It cannot establish peak usage, device memory consumption or total system savings. Phase 16's logical CPU weight counts remain useful separately.
+
+The repeat GPU and NPU compile calls took 15.93 and 19.25 seconds. Earlier calls overlapping CPU work took 29.03 and 212.37 seconds. We did not clear driver caches or control laptop clocks, so the cause of the variation is unresolved. Use the table for warm comparisons only. Phase 16's cached CPU numbers answer a different question.
+
+The INT8 repeat took 119.19 seconds per eight IDs versus 95.08 seconds during overlapping work. Budget time for six generations plus quality checks. The CPU packed operator processes 16 rows on every step here, whereas Phase 16 used a five-row prefill followed by single rows. That explains the extra work, but profiling is needed to explain the magnitude. The slower repeat rules out concurrent compilation as the sole cause.
+
+### Interview practice
+
+**What proves execution?** We requested one plugin, read EXECUTION_DEVICES from the compiled model, and synchronously retrieved real outputs. This is runtime placement evidence. Tokenization, array preparation, finite checks and argmax still run on the host. We did not profile individual kernels or measure power.
+
+**Why can a faster accelerator feel slower?** If compilation costs $C$ seconds and a warm request saves $\Delta t$, the compilation cost alone takes more than $C/\Delta t$ requests to recover. A new CLI process recompiles. A persistent worker could reuse the compiled model. A fair cold-start comparison must also include loading on both sides.
+
+**Why keep CPU serving?** Each eight-ID run here processes $8\times16=128$ token positions. With a five-token prompt and KV reuse, only $5+7=12$ positions need new projections. The static path also returns all vocabulary scores for every row. A serving experiment should keep KV state on device, return only needed scores and test cancellation, concurrency and tail latency before changing the default.
+
+**Does agreement imply equal quality?** Greedy decoding asks only which logit wins. Teacher forcing measures the probability assigned to each true next token under identical prefixes. We average $-\log p(y_t\mid x_{<t})$ over 23 targets, weighting each token equally. One flipped winner can coexist with a tiny loss difference. Four sentences cannot establish general model quality.

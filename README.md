@@ -1,5 +1,29 @@
 # InferX
 
+**Phase 17 — Intel GPU and NPU feasibility.** [Walkthrough and results](docs/walkthrough.md#26-phase-17-intel-gpu-and-npu-feasibility) · [Backend](app/intel.py) · [Benchmark](experiments/benchmark_intel.py) · [Tests](tests/test_intel.py)
+
+Intel Arc and AI Boost both ran the full offline Qwen2.5-0.5B-Instruct forward pass. OpenVINO reported GPU.0 and NPU.0 respectively. All four modes generated the same eight IDs. Each Intel device agreed with CPU FP32 on 22 of 23 teacher-forced predictions.
+
+Median warm time for eight IDs was 0.586 s on NPU, 0.751 s on GPU, 1.469 s on CPU FP32 and 119.189 s on CPU INT8. This experiment recomputes a fixed 16-token window. Compilation alone took 19.25 s on the repeat NPU run and 15.93 s on GPU. Allow several minutes for the INT8 benchmark. See the walkthrough for memory, startup variation and quality.
+
+Use the opt-in CLI for short greedy prompts. The API and existing generation commands stay on CPU. After installing project requirements and caching Qwen, run in PowerShell.
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+& $py -m pip install openvino==2026.5.1
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+& $py -m experiments.benchmark_intel probe
+& $py -m experiments.benchmark_intel export
+& $py -m experiments.benchmark_intel GPU --once --prompt "The capital of France is" --tokens 8
+foreach ($mode in "fp32","int8","GPU","NPU") {
+    & $py -m experiments.benchmark_intel $mode
+}
+```
+
+**Interview question — Why keep CPU serving?** The static graph recomputes 16 positions per step, requires compilation and has no KV reuse. The server needs variable histories, continuous batching and cancellation. This feasibility test measures one short request at a time.
+
 **Phase 16 — CPU weight-only INT8.** [Math and measurements](docs/walkthrough.md#25-phase-16-weight-only-int8) · [Implementation](app/quantization.py) · [Benchmark](experiments/benchmark_quantization.py)
 
 FP32 stays the default. On cached Qwen, quantizing 168 decoder projections reduced logical model storage from 1,884.59 to 862.00 MiB. Eight greedy IDs matched, but median latency rose from 1.23 to 4.00 seconds. Use INT8 for lower steady-state memory when slower generation is acceptable. Startup still loads FP32. Tested with PyTorch 2.15.0+cpu using a private CPU operator.
@@ -351,7 +375,7 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 14 | API compatibility and serving | Text and chat completions, validation, concurrent requests and offline HTTP parity |
 | 15 | Streaming, cancellation and backpressure | Verified SSE parity, overload, disconnects, shutdown and KV reclamation |
 | 16 | CPU weight-only INT8 | Verified memory, latency, quality probes and streaming |
-| 17 | Intel GPU and NPU feasibility | Compare supported configurations with CPU |
+| 17 | Intel GPU and NPU feasibility | Verified offline Qwen on Arc and AI Boost against FP32 and INT8 CPU controls |
 | 18–19 | Metrics and Next.js dashboard | Display live queue depth, time to first token, output token rate and tail latency |
 | 20–22 | Benchmarking, deployment, CI and final review | Reproduce the service and tests from a clean checkout and publish measured trade-offs |
 
