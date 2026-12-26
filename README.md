@@ -1,5 +1,40 @@
 # InferX
 
+**Phase 14 — Local HTTP serving.** [Walkthrough](docs/walkthrough.md#23-phase-14-http-serving) · [Routes](app/main.py) · [Engine](app/engine.py) · [Tests](tests/test_api.py)
+
+One FastAPI process loads Qwen2.5-0.5B-Instruct once. InferX schedules up to two active sequences on CPU FP32. The API supports a non-streaming subset of OpenAI text and chat completions. Keep it on localhost. It has no authentication or queue limit.
+
+### Run Phase 14 on Windows
+
+Install dependencies with ` .\.venv\Scripts\python.exe -m pip install -r requirements.txt` before going offline. With the weights already cached, run these commands from the repository root.
+
+```powershell
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+In a second PowerShell window try the following.
+
+```powershell
+$base = "http://127.0.0.1:8000"
+Invoke-RestMethod "$base/health"
+$model = (Invoke-RestMethod "$base/v1/models").data[0].id
+$body = @{model=$model; prompt="The capital of France is"; temperature=0; max_tokens=4}
+$reply = Invoke-RestMethod "$base/v1/completions" -Method Post -ContentType application/json -Body ($body | ConvertTo-Json)
+$reply.choices[0].text
+$reply.usage
+$chat = @{model=$model; messages=@(@{role="user"; content="What is 2 + 2?"}); temperature=0; max_tokens=4}
+(Invoke-RestMethod "$base/v1/chat/completions" -Method Post -ContentType application/json -Body ($chat | ConvertTo-Json -Depth 5)).choices[0].message.content
+```
+
+Stop with Ctrl+C. In the first shell run ` .\.venv\Scripts\python.exe -m experiments.smoke_api` for an isolated HTTP parity check and ` .\.venv\Scripts\python.exe -m pytest -q` for the suite. See Phase 13 below for the optional DLL setup.
+
+**Interview question — Why share one scheduler?** A single owner can pack multiple clients into one forward and prevent simultaneous writes to the same KV allocator. A separate Uvicorn worker would load another copy of the weights.
+
+**Verified locally.** 127 tests passed with the native DLL available. Two concurrent offline HTTP calls matched dense cached generation on all eight output IDs. The five-token France prompt returned `" Paris. It is"`. The 37-token formatted chat returned `"2 + 2"` at the four-token limit. All 256 cache blocks were free afterward.
+
 **Phase 13 complete.** [Profiling, math and results](docs/walkthrough.md#22-phase-13-python-and-c-integration) · [Python binding](app/rmsnorm.py) · [C++ kernel](cpp/rms.cpp) · [Tests](tests/test_native_rms.py)
 
 Native RMSNorm reduced the isolated single-row median from 92.74 to 28.15 µs. The matched Phase 12.5 workload took 2338.92 ms with PyTorch and 2342.34 ms with C++. All eleven output IDs matched. PyTorch remains the default. Use the native_rms() context manager around inference to opt in.
@@ -84,7 +119,7 @@ $env:HF_HUB_OFFLINE='1'
 
 **Phase 4 complete.** The bounded [RequestQueue](cpp/request_queue.h) and [ThreadPool](cpp/thread_pool.h) support concurrent submission, sleeping workers and graceful shutdown. [Results and commands](#phase-4-progress) · [Worker pool walkthrough](docs/walkthrough.md#8-phase-4-worker-pool)
 
-**What works end to end today?** Offline generation returns the continuation. A valid request to `POST /generate` still returns the prompt unchanged. HTTP integration and concurrent inference remain open.
+**What works end to end today?** Offline and HTTP generation return the continuation. Legacy `POST /generate` accepts a prompt and sampling options and returns `{"text":"..."}`.
 
 ## How to use this guide
 
@@ -113,15 +148,15 @@ FIFO gives us a simple ordering rule. A long request can delay shorter requests 
 
 ### Phase 2 — Validate inputs and understand tokenization
 
-[Schemas](app/schemas.py) validate the public request before expensive work begins. [FastAPI](app/main.py) exposes the endpoint. The [engine](app/engine.py) is a separate placeholder.
+[Schemas](app/schemas.py) validate the public request before expensive work begins. [FastAPI](app/main.py) forwards validated requests to the [engine](app/engine.py).
 
 | Field | Accepted input | Default |
 |---|---|---|
-| prompt | String of at least one character, including whitespace | Required |
-| max_tokens | Positive integer | 100 |
+| prompt | Nonblank string up to 32,768 characters | Required |
+| max_tokens | Integer from 1 through 2,048 subject to the combined context limit | 100 |
 | temperature | 0 through 2 inclusive | 0.7 |
 
-The [learning tokenizer](app/tokenizer.py) lowercases and splits words, then maps them to IDs. Unknown words and IDs raise errors. This makes vocabulary lookup easy to inspect, but loses capitalization and original spacing. Generation settings are validated only. A future scheduler must carry them through to decoding.
+The [learning tokenizer](app/tokenizer.py) lowercases and splits words, then maps them to IDs. Unknown words and IDs raise errors. This makes vocabulary lookup easy to inspect, but loses capitalization and original spacing. Phase 14 uses Qwen's tokenizer and passes sampling settings to the scheduler.
 
 **Interview question — Why use a second tokenizer for Qwen?** Each model embedding row corresponds to a specific token ID learned during training. Our word IDs have different meanings. Qwen needs its matching tokenizer.
 
@@ -154,7 +189,7 @@ Run the following from the repository root in PowerShell using the existing Wind
 .\.venv\Scripts\python.exe -m pytest -q tests/test_scheduler.py tests/test_tokenizer.py tests/test_concurrency_baseline.py
 ```
 
-For a fresh environment, [requirements.txt](requirements.txt) currently lists only the model dependencies. The tests above also require pytest. The API uses FastAPI and Pydantic and needs an ASGI server such as Uvicorn to serve HTTP.
+For a fresh environment, [requirements.txt](requirements.txt) includes model, serving and test dependencies.
 
 **Setup.** The [benchmark](experiments/concurrency/baseline.py) preloads A, B and C with simulated waits of 300, 50 and 100 ms. All share one arrival timestamp. The sequential run calls each task directly. The threaded run uses three ThreadPoolExecutor workers. The submitting thread drains the FIFO in both cases.
 
@@ -270,7 +305,7 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 
 | Phase | Work | Evidence of completion |
 |---|---|---|
-| 1–3 | Foundations, validation and model loading | Queue and tokenizer tests passed, model load recorded. API validation tests remain open. |
+| 1–3 | Foundations, validation and model loading | Queue, tokenizer and API validation covered. Model load recorded. |
 | 4 | Concurrency, synchronization, processes, asyncio and C++ thread pool | Compare workloads, reproduce and fix a race, verify bounded submission and graceful shutdown |
 | 5–6 | Transformer and uncached greedy generation | Offline text, reference comparison and stopping tests passed |
 | 7 | Sampling | Temperature, top-k and top-p verified |
@@ -281,7 +316,8 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 12 | Continuous batching | Variable histories, batched decode, dynamic membership and sampling parity verified |
 | 12.5 | Mixed batching | Chunked prefill, token budgets, packed attention and late-arrival performance verified |
 | 13 | Python and C++ integration | Profiled mixed inference and verified opt-in C++ RMSNorm parity and overhead |
-| 14–15 | API compatibility, streaming, cancellation and backpressure | Test concurrent clients, overload behavior, disconnects and resource cleanup |
+| 14 | API compatibility and serving | Text and chat completions, validation, concurrent requests and offline HTTP parity |
+| 15 | Streaming, cancellation and backpressure | Test overload behavior, disconnects and resource cleanup |
 | 16–17 | Quantization, Intel GPU and NPU feasibility | Compare supported configurations with CPU on quality, latency and memory |
 | 18–19 | Metrics and Next.js dashboard | Display live queue depth, time to first token, output token rate and tail latency |
 | 20–22 | Benchmarking, deployment, CI and final review | Reproduce the service and tests from a clean checkout and publish measured trade-offs |

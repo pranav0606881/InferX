@@ -1,5 +1,7 @@
 # InferX · Code walkthrough
 
+[Phase 14 HTTP serving](#23-phase-14-http-serving)
+
 [Phase 13 Python and C++ integration](#22-phase-13-python-and-c-integration)
 
 [Phase 12.5 mixed batching](#21-phase-125-mixed-batching)
@@ -63,6 +65,8 @@ Ek aur dequeue se 102 milega. Uske baad dequeue returns None. Caller ko empty ca
 **Concurrency risk.** Maan lo queue mein sirf A hai. T1 empty check karta hai. T2 bhi check karta hai. T1 A remove karta hai. Ab T2 popleft kare toh empty deque par IndexError aa sakta hai. Check aur remove ko ek protected operation banana hoga. Current experiment mein main thread akela dequeue karta hai.
 
 ### Day 2 · API aur tokenizer ke alag paths
+
+Historical snapshot of the original echo exercise. [Phase 14](#23-phase-14-http-serving) replaces the handler and engine below.
 
 [main.py](../app/main.py) import hote hi FastAPI object create hota hai. Decorator POST /generate ko handler se register karta hai. Handler ka body request aane par execute hota hai.
 
@@ -1237,3 +1241,134 @@ Total milliseconds in trial order, rounded to integers, were 2452, 2408, 2302, 2
 **Why does inference mode matter?** Raw writes create no autograd graph. Training needs the PyTorch expression to compute gradients.
 
 **How would you verify correctness?** Compare tensors within tolerance, then compare actual generated IDs. Even a small change can reverse two nearly tied logits. [Tests](../tests/test_native_rms.py) also cover odd widths, zero vectors, missing libraries, error recovery and fallback. See the [README](../README.md) for commands.
+
+## 23. Phase 14 HTTP serving
+
+### What changed and why
+
+Before this phase a successful HTTP response proved that FastAPI could parse a string. Now another program can call InferX without importing PyTorch. The client supplies JSON, the server owns model weights and temporary attention memory, and the response contains only the continuation. Read [the Windows commands](../README.md#run-phase-14-on-windows) first. The [HTTP smoke test](../experiments/smoke_api.py) starts its own server on a free loopback port.
+
+### Follow one request from the socket to a token
+
+1. Uvicorn imports [main.py](../app/main.py). Import registers routes. On startup, lifespan calls Engine.load once per process. [ModelLoader](../app/model_loader.py) loads the pretrained tokenizer and FP32 weights and sets evaluation mode. Evaluation changes training-dependent layers. Separately, inference mode in [TokenScheduler.step](../app/token_scheduler.py) avoids recording a gradient graph.
+2. Send the following body to POST /v1/completions. [CompletionRequest](../app/schemas.py) checks types and ranges. The route checks the model name and rejects streaming before scheduling. The generated request ID distinguishes even identical prompts. The created field counts Unix seconds.
+
+```json
+{"model":"Qwen/Qwen2.5-0.5B-Instruct","prompt":"The capital of France is","temperature":0,"max_tokens":4}
+```
+
+3. In [Engine.generate](../app/engine.py), a future represents one answer that will become available later. The handler enqueues the ID, options and future, then awaits that future. This releases the event loop to accept another HTTP request. The worker keeps a dictionary keyed by ID so responses can finish in a different order.
+4. Engine._submit calls the tokenizer. A tensor is an array with a shape, element type and device. Here input_ids is a CPU integer array of shape [1, 5]. One row contains five vocabulary indices. The attention mask has five ones because every position is real. The worker saves the input length now because the scheduler later replaces the prompt with a single new ID.
+5. [DecodeScheduler.submit](../app/decode_scheduler.py) reserves enough capacity at admission for the worst case. With prompt length P, generation limit G and block size B, the reservation is ceil((P + G - 1) / B). The last predicted token never needs to become an input. Here ceil(8 / 16) = 1 block. Allocation happens as KV entries are written. Two requests of at most 2,048 tokens each fit in 256 blocks of 16 positions.
+6. During prefill the embedding lookup selects five rows of width 896. Each decoder layer mixes information from allowed earlier positions and the current one. The final projection gives one score per vocabulary entry for the next token. The mixed path returns one such vector per ready sequence. A long prompt can consume several 32-token chunks before it has any output. An empty event list alone cannot mean completion.
+7. For temperature zero, argmax selects the index of the largest score. With positive temperature T, probabilities are proportional to exp((z_i - max(z)) / T). Subtracting the maximum prevents overflow without changing ratios. [Sampling](../app/sampling.py) optionally keeps the k largest scores and then the smallest sorted prefix reaching probability p, renormalizes and draws once. A seeded request gets its own CPU generator so another client's draws do not advance its random stream.
+8. For this prompt the first selected ID was 12095. The next forward receives [[12095]] with shape [1, 1] and reads the previous five positions from the cache. Three more selections give 13, 1084 and 374. The scheduler retires the request, closes its cache scope and returns the block. The engine decodes the four generated IDs together, preserving the leading space.
+
+The following excerpt omits the varying ID, timestamp and model fields.
+
+```json
+{
+  "object": "text_completion",
+  "choices": [{"index": 0, "text": " Paris. It is", "finish_reason": "length", "logprobs": null}],
+  "usage": {"prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9}
+}
+```
+
+An EOS selection gives finish_reason "stop". It counts as a generated ID even when skip_special_tokens hides it. Counting words or re-encoding the displayed string would give misleading usage.
+
+### Try the client and inspect the tensors
+
+With the README server running, save this client as a Python script and run it with the project interpreter. It uses the standard library. Change max_tokens to 32 to give the chat answer more room.
+
+```python
+import json
+from urllib.request import Request, urlopen
+
+def post(path, **body):
+    req = Request("http://127.0.0.1:8000" + path,
+                  data=json.dumps(body).encode(),
+                  headers={"Content-Type": "application/json"})
+    with urlopen(req, timeout=120) as response:
+        return json.load(response)
+
+print(post("/generate", prompt="The capital of France is", temperature=0, max_tokens=4))
+chat = post("/v1/chat/completions", model="Qwen/Qwen2.5-0.5B-Instruct",
+            messages=[{"role": "user", "content": "What is 2 + 2?"}],
+            temperature=0, max_tokens=4)
+print(chat["choices"][0]["message"], chat["usage"])
+```
+
+For a separate offline exercise, run this in Python from the repository root. Only tokenizer files are needed. Compare the raw and formatted inputs.
+
+```python
+from transformers import AutoTokenizer
+from app.model_loader import ModelLoader
+
+tok = AutoTokenizer.from_pretrained(ModelLoader.MODEL_NAME, local_files_only=True)
+x = tok("The capital of France is", return_tensors="pt")
+print(x.input_ids.shape, x.input_ids.tolist(), x.attention_mask.tolist())
+print(repr(tok.decode([12095, 13, 1084, 374])))
+messages = [{"role": "user", "content": "What is 2 + 2?"}]
+formatted = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+print(repr(formatted))
+print(tok(formatted, add_special_tokens=False, return_tensors="pt").input_ids.shape)
+```
+
+Chat history is supplied afresh on each request. Qwen's template inserts role boundaries and an assistant generation cue. The second tokenizer call disables extra special tokens because the template already supplies them. In the local run the full chat input occupied 37 positions. The four output IDs [17, 488, 220, 17] decoded to "2 + 2". The limit cut off the answer before a result appeared. This exercise checks serving fidelity, not arithmetic quality.
+
+### Contract and failure experiments
+
+| Route | Behavior |
+|---|---|
+| GET /health | 200 when loaded. A failed load leaves the process reachable with 503 until restarted. |
+| GET /v1/models | Lists the configured model, even when unavailable. The zero creation timestamp is a placeholder. |
+| POST /generate | Single prompt, no model field. Returns a text field. Schema failures retain 422. |
+| POST /v1/completions | Required model and one prompt. Read choices[0].text. |
+| POST /v1/chat/completions | Required model and 1 to 128 text messages with system, user or assistant roles. Read choices[0].message.content. |
+
+Each prompt or message must contain non-whitespace text and fit 32,768 characters. Shared defaults are max_tokens 100, temperature 0.7, top_p 1, top_k 0 and no seed. Temperature ranges from 0 to 2, top_p is in (0, 1], top_k is a nonnegative integer and seeds range from 0 through 2^63 - 1. The /v1 routes accept n=1 and stream=false. Arrays of prompts, tools, custom stop strings, log probability requests and unknown fields are unsupported. This is a subset of the wire format. No SDK compatibility matrix was tested.
+
+Try setting max_tokens to 0, sending the string "4" or adding stream=true to the text request. Each returns HTTP 400 on /v1. For example, the streaming response is
+
+```json
+{"error":{"message":"Streaming is unsupported","type":"invalid_request_error","param":"stream","code":"unsupported"}}
+```
+
+A wrong model returns 404. Setting max_tokens to 2048 with the five-token prompt passes numeric validation but fails the combined context check with 400 before KV allocation. The service cap is deliberately smaller than Qwen's model context. An inference exception returns 500 with a generic message. The server logs details locally. A failed shared forward can have partially updated several layers, so the worker fails the current group and clears remaining reservations before processing more requests.
+
+### Ownership and tradeoffs
+
+The essential scheduling loop is shown in abbreviated pseudocode. Compare it with Engine._run.
+
+```python
+while work_remains:
+    admit_up_to_two_requests()
+    await asyncio.to_thread(scheduler.step)
+    resolve_futures_for_finished_requests()
+```
+
+The worker awaits each submission and step before touching the scheduler again. Different executor threads may run successive calls, but only one call mutates this pool at a time. Each round has a 64-query budget shared across prefill and decode. A second arrival can join between rounds without waiting for the first answer. A lock around an entire generation would simplify ownership but serialize clients. Multiple independent worker processes would duplicate model memory.
+
+Shutdown places a sentinel behind accepted work and drains it before closing the scheduler. Shielding the future lets accepted work finish even if a handler is cancelled. This spends CPU on disconnected clients. The input queue is unbounded, and schema checks do not cap raw HTTP body size. Keep this local. Phase 15 should bound waiting work, reject overload, stream tokens and reclaim disconnected requests. There is no authentication, cross-request prefix reuse or production load test here.
+
+### Verification and interview practice
+
+Run the following from the repository root with the offline and thread variables set as in the README.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_api.py
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m experiments.smoke_api
+```
+
+[API tests](../tests/test_api.py) use a tiny randomly initialized Qwen and controlled tokenizer. They exercise actual scheduler code, both stop reasons, malformed inputs, legacy response compatibility, four concurrent seeded clients, a failed forward followed by success, unavailable startup and shutdown cleanup. The full suite passed 127 tests in 37.84 seconds with the Phase 13 DLL available.
+
+The smoke test used offline Qwen on CPU FP32 with four OpenMP and MKL threads. Two clients sent the requests above over real loopback HTTP. A test-only wrapper recorded IDs by response ID. Dense cached generate_ids independently processed each input, including direct template tokenization for chat. Both sets of four IDs, decoded strings and token counts matched. All 256 blocks were available with no pending states. This compares two InferX paths sharing decoder code. It cannot establish correctness against an independent implementation or a throughput improvement.
+
+**Why use async when the model is CPU-bound?** Awaiting the worker leaves the event loop free for other sockets. The model still pays the full computation cost.
+
+**Why check usage separately from text?** Special tokens can disappear during decoding. Correct-looking text can hide a wrong prompt template or EOS count.
+
+**Why distinguish 400 from 503?** The client can correct an invalid token budget. A valid request sent to an unloaded model requires the service to recover.
+
+**Can a seed guarantee identical answers on every device?** It controls draws. Numerical differences in logits or changes to sampling algorithms can still change the selected IDs.
