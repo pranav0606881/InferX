@@ -1,3 +1,9 @@
+.answers { margin-bottom:16px }
+.answers .row { flex-wrap:wrap }
+.feed { margin-top:12px }
+.feed article { border-top:1px solid #e2e7ed; padding:14px 8px 14px 0 }
+.feed article p { display:block; white-space:pre-wrap; overflow-wrap:anywhere; font-size:15px; line-height:1.65; color:#253b50; max-width:90ch }
+.feed small { display:block; margin-top:6px; color:#95500b; font-size:12px }
 * { box-sizing:border-box }
 body { margin:0; background:#f5f7fa; color:#162538; font:14px "Segoe UI",Arial,sans-serif; font-variant-numeric:tabular-nums }
 header { background:white; border-bottom:1px solid #dfe5eb }
@@ -6,6 +12,10 @@ nav,nav b,.heading,.controls,button,h2,p,.row,.legend,.legend span,footer,a,.bad
 nav { height:66px; color:#586779; font-weight:500 }
 nav b { color:#112237; font-size:22px; letter-spacing:-1px }
 nav svg,a { color:#007970 }
+.views { display:flex; gap:6px; font-size:14px }
+.views a { color:#526176; padding:9px 13px; border-radius:8px }
+.views a:hover { background:#f2f6f8 }
+.views a[aria-current] { background:#e1f5f1; color:#00685f }
 .divider { width:1px; height:22px; background:#dbe1e9; margin:0 10px }
 .badge { margin-left:auto; background:#eff2f6; color:#526276; border-radius:30px; padding:6px 12px; font-size:13px; font-weight:600 }
 .badge:before { content:""; width:7px; height:7px; border-radius:50%; background:currentColor }
@@ -56,7 +66,9 @@ a { text-decoration:none; font-weight:600; gap:3px }
   .charts { grid-template-columns:100% }
 }
 @media(max-width:600px) {
-  nav { font-size:0; gap:0 }
+  nav { flex-wrap:wrap; height:auto; padding:12px 0 }
+  .views { order:1; width:100% }
+  .views a { justify-content:center; flex:1; padding:9px 4px }
   .divider { display:none }
   .stats,.charts,.details { gap:10px; margin-bottom:10px }
   .details { grid-template-columns:100% }

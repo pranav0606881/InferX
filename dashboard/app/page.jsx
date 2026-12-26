@@ -90,7 +90,68 @@ function Plot({rows, span, fields, names, unit, id}) {
   </div>
 }
 
+function LoadTest({active}) {
+  const [paused,setPaused] = useState(false)
+  const [run,setRun] = useState(null)
+  const [failed,setFailed] = useState(false)
+  useEffect(() => {
+    if (!active || paused) return
+    const controller = new AbortController()
+    let timer
+    async function refresh() {
+      try {
+        const res = await fetch('/api/load-test', {cache:'no-store', signal:controller.signal})
+        if (!res.ok) throw new Error()
+        const data = await res.json()
+        if (data && !Array.isArray(data.rows)) throw new Error()
+        if (!controller.signal.aborted) {
+          setRun(data)
+          setFailed(false)
+        }
+      } catch {
+        if (!controller.signal.aborted) setFailed(true)
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(refresh, 1000)
+      }
+    }
+    refresh()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [active,paused])
+  if (!active) return null
+  return <>
+    <div className="heading">
+      <div><h1>LLM Responses</h1><p>Latest load test · Up to 100 responses, newest first</p></div>
+      <button className="pause" onClick={() => setPaused(!paused)}>
+        {paused ? <Play size={14}/> : <Pause size={14}/>}{paused?'Resume':'Pause'} responses
+      </button>
+    </div>
+    <section className="answers">
+    <div className="row"><h2>Questions and answers</h2>
+      {run && <b>{run.completed} / {run.total} finished</b>}</div>
+    {failed && <p role="alert">Could not refresh load test results.</p>}
+    {!run && !failed && <p>Run load_test.py to see questions and answers here.</p>}
+    {run && !run.rows.length && <p>Waiting for the first response…</p>}
+    {run?.rows.length > 0 && <>
+      <div className="feed">
+        {run.rows.map(r => <article key={r.id}>
+          <div className="row"><b>#{r.id} · {r.prompt}</b>
+            <span>{r.seconds}s {r.error ? '· Failed' : '· '+r.tokens+' tokens'}</span></div>
+          <p>{r.error || r.answer || 'Empty response'}</p>
+          {r.truncated && <small>Token limit reached</small>}
+        </article>)}
+      </div>
+    </>}
+  </section></>
+}
+
 export default function Dashboard() {
+  const [responses,setResponses] = useState(false)
+  useEffect(() => {
+    const sync = () => setResponses(window.location.hash === '#responses')
+    sync()
+    window.addEventListener('hashchange', sync)
+    return () => window.removeEventListener('hashchange', sync)
+  }, [])
   const [paused,setPaused] = useState(false)
   const [range,setRange] = useState('1 min')
   const [mode,setMode] = useState('Completion')
@@ -104,10 +165,16 @@ export default function Dashboard() {
   const usage = cache && cache.utilization*100
 
   return <>
-    <header><nav><b><Layers size={24}/>InferX</b><span className="divider"/>Monitoring
+    <header><nav><b><Layers size={24}/>InferX</b><span className="divider"/>
+      <div className="views">
+        <a href="#overview" aria-current={!responses ? 'page' : undefined}>Overview</a>
+        <a href="#responses" aria-current={responses ? 'page' : undefined}>LLM Responses</a>
+      </div>
       <span className={'badge '+(down?'down':status==='Live'?'live':'')} role="status">{status}</span>
     </nav></header>
     <main>
+      <LoadTest active={responses}/>
+      {!responses && <>
       <div className="heading">
         <div><h1>Inference overview</h1>
           <p><Server size={14}/> Engine metrics · {m ? 'Last update '+stamp(m.time) : 'Waiting for first snapshot'}</p>
@@ -161,6 +228,7 @@ export default function Dashboard() {
         </section>
       </div>
       <footer>Target refresh · 1 second <a href="/api/metrics" target="_blank" rel="noreferrer">View JSON <ArrowUpRight size={14}/></a></footer>
+      </>}
     </main>
   </>
 }
