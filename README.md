@@ -1,5 +1,37 @@
 # InferX
 
+## Phase 19 — Next.js monitoring dashboard
+
+[Walkthrough and tests](docs/walkthrough.md#28-phase-19-nextjs-monitoring-dashboard) · [Dashboard](dashboard/app/page.jsx) · [Metrics proxy](dashboard/app/api/metrics/route.js) · [Live check](experiments/smoke_dashboard.py)
+
+Watch output rate, queue depth, active jobs, P50/P95/P99 completion and first-token times, KV cache usage and request outcomes. Pause the display or switch between one and five minutes of browser history. A stale warning preserves the last reading during outages.
+
+![InferX dashboard with simulated test traffic](docs/dashboard.png)
+
+*Simulated browser test data. The live offline Qwen check recorded four tokens, 430.30 ms to first token and 885.05 ms to completion. One request cannot establish tail performance.*
+
+From the repository root with the Python environment and cached model ready, start one API worker in PowerShell.
+
+```powershell
+$env:HF_HUB_OFFLINE="1"
+$env:OMP_NUM_THREADS="4"
+$env:MKL_NUM_THREADS="4"
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+In a second terminal use Node.js (tested on 22.20.0) and npm.
+
+```powershell
+Set-Location dashboard
+npm.cmd ci
+npm.cmd run build
+npm.cmd start
+```
+
+Open [the dashboard](http://127.0.0.1:3000) and [submit a request](docs/walkthrough.md#follow-one-request-through-the-code). For development use `npm.cmd run dev` instead of building and starting. To change the upstream, set `$env:INFERX_API_URL="http://127.0.0.1:8000"` to the desired API origin before starting Next.js. Keep both services local.
+
+149 Python tests, three dashboard unit tests, the production build and Edge browser checks passed. **Why a proxy?** The page can read validated snapshots from its own origin without enabling cross-origin access on FastAPI. Each open tab adds about one upstream request per second.
+
 **Phase 18 — Live inference metrics.** [Walkthrough](docs/walkthrough.md#27-phase-18-live-inference-metrics) · [Collector](app/metrics.py) · [Engine](app/engine.py) · [HTTP check](experiments/smoke_api.py)
 
 Poll `GET /metrics` once a second from the Phase 19 dashboard server. One JSON snapshot reports waiting and active jobs, first-token and completion times, output IDs per second, outcomes and KV block use. Empty percentiles are null. Counters reset with the engine. Use one worker for a consistent view.
@@ -394,7 +426,7 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 16 | CPU weight-only INT8 | Verified memory, latency, quality probes and streaming |
 | 17 | Intel GPU and NPU feasibility | Verified offline Qwen on Arc and AI Boost against FP32 and INT8 CPU controls |
 | 18 | Inference metrics | JSON snapshots, streaming, overload, disconnect and cache recovery |
-| 19 | Next.js dashboard | Plot the live metrics and distinguish idle from unavailable |
+| 19 | Next.js dashboard | Verified live Qwen metrics, browser controls, failure recovery and responsive layout |
 | 20–22 | Benchmarking, deployment, CI and final review | Reproduce the service and tests from a clean checkout and publish measured trade-offs |
 
 Potential follow-ups include speculative decoding, chunked prefill, SIMD, custom kernels and distributed serving. Prioritize them when profiling identifies a specific bottleneck.

@@ -22,6 +22,8 @@ Thumbs.db
 # Build and distribution files
 build/
 dist/
+node_modules/
+.next/
 *.egg-info/
 
 # Logs

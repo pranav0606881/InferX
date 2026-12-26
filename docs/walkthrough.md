@@ -1,5 +1,7 @@
 # InferX · Code walkthrough
 
+[Phase 19 monitoring dashboard](#28-phase-19-nextjs-monitoring-dashboard)
+
 [Phase 18 live inference metrics](#27-phase-18-live-inference-metrics)
 
 [Phase 17 Intel GPU and NPU](#26-phase-17-intel-gpu-and-npu-feasibility) · [Phase 16 CPU INT8](#25-phase-16-weight-only-int8)
@@ -1724,3 +1726,94 @@ Poll GET /metrics from the Next.js server once per second with caching disabled.
 **Why can the queue grow with low cache use?** The worker can be busy computing with both active slots occupied. Increasing cache capacity alone cannot remove that constraint.
 
 **Why use in-memory JSON?** One worker and a local dashboard need no storage service. Restarts lose history and multiple workers report separate views. Use an external collector and mergeable histogram buckets for fleet-wide reporting.
+
+## 28. Phase 19 Next.js monitoring dashboard
+
+Phase 18 produces one snapshot. Phase 19 keeps enough snapshots to see how load, output rate and latency move together. Start with the [README commands](../README.md#phase-19--nextjs-monitoring-dashboard). The page starts empty until a real snapshot arrives.
+
+![Dashboard with simulated test traffic](dashboard.png)
+
+*Illustration from the browser test using a minute of synthetic data. The measured Qwen results are listed separately below.*
+
+### Follow one request through the code
+
+With both servers running, open http://127.0.0.1:3000 and leave the tab visible. In a third PowerShell terminal run this command.
+
+~~~powershell
+$body = @{
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    prompt = "The capital of France is"
+    temperature = 0
+    max_tokens = 4
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/v1/completions -ContentType "application/json" -Body $body
+Invoke-RestMethod http://127.0.0.1:3000/api/metrics | ConvertTo-Json -Depth 4
+~~~
+
+1. The POST goes directly to FastAPI. Phase 18 counts generated IDs and records the elapsed times. The dashboard only reads metrics. Clicking Pause leaves generation running.
+2. The [React page](../dashboard/app/page.jsx) runs a polling loop in the browser. Its fetch targets /api/metrics on the same origin as the page. A Next.js route handler is server code that answers an HTTP request.
+3. The [route handler](../dashboard/app/api/metrics/route.js) reads INFERX_API_URL on the server, constructs a fixed /metrics path, refuses redirects and disables caching. This avoids opening FastAPI to cross-origin browser requests. A URL passed by a visitor cannot change the target.
+4. [Validation](../dashboard/lib/metrics.mjs) checks the expected fields before the browser plots anything. Request counts must be nonnegative integers, percentiles must be ordered, and cache utilization must agree with the block counts. Zero timing samples require null percentiles. An unavailable model returns 503, a malformed snapshot or failed connection returns 502, and a three-second upstream timeout returns 504.
+5. A successful response gets a browser receipt timestamp. React state holds the recent rows. Changing state renders updated cards and Recharts SVG paths. Hover over a point for values. Switch between Completion and TTFT to inspect each distribution. The summary cards always show median TTFT and P95 completion latency.
+6. The next poll waits for the previous request to finish. For a 120 ms fetch the remaining wait is about 880 ms. A slow fetch gets at least 100 ms of rest before retrying. A six-second browser timeout bounds a stalled proxy call. The effect cleanup aborts the pending request and clears the timer on pause or unmount.
+
+### Reading the display
+
+| Display | Calculation and scope |
+|---|---|
+| Throughput | Server's ten-bucket count divided by 10, in generated IDs/s. Each poll reads the already calculated rate. |
+| First token and tail latency | P50 TTFT and P95 completion time, in ms. With no observations the value is a dash. |
+| Output tokens | Engine lifetime total, including work done before cancellation. |
+| Latency lines | P50, P95 and P99 from the last 1,024 observations of the selected metric. A point is a snapshot of percentiles, never the duration of the poll. |
+| Request load | Active includes processing slots, queued counts waiting jobs. Both can return to zero between polls. |
+| KV cache | Ring uses 100 × used / total. Reservations are shown separately. |
+| Outcomes | Each bar width is 100 × category count / sum of all seven counts. With no outcomes all widths are zero. |
+
+**Illustrative arithmetic.** If 64 of 256 blocks are occupied then the ring reads 25%. If 8 jobs completed, 1 was cancelled and 2 were overloaded, the completed share is 8 / 11 × 100 ≈ 72.73%. If the next poll also reports eight completions, the total stays eight. Adding cumulative counts would double count work.
+
+### What happens if the server disappears?
+
+A healthy but idle engine reports Live, zero activity and possibly no timing samples. A failed poll retains the last good snapshot, marks it stale and retries. The chart ends at the last successful update. On recovery, a gap greater than 2.5 seconds inserts a missing point so the chart does not imply continuous observations. A decrease in a cumulative counter or a backwards browser clock clears the history. A restart can go undetected if all counters catch up between polls.
+
+The one-minute and five-minute switches change the visible time range. They do not recalculate server percentiles. At one sample per second, five minutes is about 300 observations. A 301-row cap bounds memory even with gap markers. Refreshing the page clears browser history. Each open tab polls independently. Background tabs may be throttled. Use a single inference worker and keep both services local. A shared deployment would need access controls, aggregation across workers and a persistent history store.
+
+### Reproduce the tests
+
+Run from the repository root after installing dependencies. The browser tests use an installed Microsoft Edge. Set BROWSER_CHANNEL to chrome to use installed Chrome instead. The browser checks start temporary loopback servers, so stop any development build using the same .next directory first.
+
+~~~powershell
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+$py = ".\.venv\Scripts\python.exe"
+& $py -m pytest -q
+Push-Location dashboard
+npm.cmd ci
+npm.cmd test
+npm.cmd run build
+npm.cmd run smoke
+Pop-Location
+& $py -m experiments.smoke_dashboard
+~~~
+
+- [Unit tests](../dashboard/tests/metrics.test.mjs) cover nulls, invalid fields, retention, gaps and resets.
+- [Browser tests](../dashboard/tests/browser.mjs) use a controlled upstream to test polling, controls, stale readings, invalid data, timeouts and recovery. They check for horizontal overflow at 1440 and 390 CSS pixels. For documentation previews create a build directory in the repository root, set CAPTURE=1 for the simulated run and inspect build/overview-1440.png and build/overview-390.png.
+- [Live check](../experiments/smoke_dashboard.py) starts a fresh engine, opens the production page in headless Edge, submits the four-token request and verifies the browser count against the API result. Both temporary servers shut down afterward.
+
+### Observed results
+
+Windows, Node 22.20.0, npm 10.9.3, Next.js 16.5.3, Python 3.13.14, cached Qwen2.5-0.5B-Instruct on CPU FP32 with four OpenMP and MKL threads. The Python suite passed 149 tests in 36.60 s. All three dashboard unit tests passed. The production build and the simulated and live Edge checks passed.
+
+One real request returned “ Paris. It is”. The engine reported four output IDs, one completion, 430.30 ms TTFT and 885.05 ms completion time. All 256 blocks were free afterward. Four IDs in ten buckets gave 0.4 tok/s. With only one sample all three percentiles coincide. The request lasted less than a polling interval, so the browser could miss its active state while still displaying the completed count. These are engine observations. We did not measure browser rendering overhead or establish a speedup over Phase 18.
+
+A repeat on the final build returned the same text and four IDs, 404.04 ms TTFT, 858.73 ms completion and zero occupied blocks at the final snapshot. Each run started a fresh engine.
+
+### Interview practice
+
+**Why poll instead of opening a WebSocket?** The API already returns small snapshots and a one-second target is sufficient for a local overview. Push delivery could reduce idle requests and capture shorter transitions if the engine emitted events.
+
+**Why keep the last successful snapshot?** Replacing a connection error with zeros would suggest that all requests finished and memory was reclaimed. Stale status and the last update time preserve the distinction.
+
+**Why keep a server-side proxy?** The browser uses one origin. The proxy applies consistent validation, timeouts and cache rules. It also adds a network hop and one upstream fetch per poll.
+
+**Can you infer the cause of high latency from the chart?** A growing queue with stable throughput suggests demand exceeds current capacity. Separate queue, prefill and decode timing or traces would be needed to identify the bottleneck.

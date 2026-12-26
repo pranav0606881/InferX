@@ -1,0 +1,7 @@
+import './style.css'
+
+export const metadata = { title: 'InferX | Inference overview', description: 'Local inference metrics' }
+
+export default function Layout({children}) {
+  return <html lang="en"><body>{children}</body></html>
+}
