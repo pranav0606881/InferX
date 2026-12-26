@@ -4,7 +4,10 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 #AutoModelForCausalLM	Loads pretrained neural network weights
 class ModelLoader:
     MODEL_NAME = "Qwen/Qwen2.5-0.5B-Instruct"
-    def __init__(self,model_name=None):
+    def __init__(self,model_name=None, *, precision="fp32"):
+        if precision not in ("fp32", "int8"):
+            raise ValueError("precision must be fp32 or int8")
+        self.precision = precision
         self.model_name = model_name or self.MODEL_NAME
         self.tokenizer=None
         self.model=None
@@ -16,6 +19,10 @@ class ModelLoader:
             self.model = AutoModelForCausalLM.from_pretrained(self.model_name, dtype=torch.float32)
             self.model.to(self.device)
             self.model.eval()
+            if self.precision == "int8":
+                from .quantization import quantize_decoder
+                quantize_decoder(self.model)
+            print(f"Decoder precision: {self.precision}")
             print("Model loaded successfully!")
             print(f"Device: {self.device}")
             return True

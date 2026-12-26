@@ -1,5 +1,6 @@
 """One event-loop owner per scheduler. Submission and forward run off-loop."""
 import asyncio
+import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -90,7 +91,7 @@ class Engine:
 
     @classmethod
     def load(cls):
-        loader = ModelLoader()
+        loader = ModelLoader(precision=os.getenv("INFERX_PRECISION", "fp32"))
         if not loader.load_model():
             raise RuntimeError("Model unavailable")
         return cls(loader.model, loader.tokenizer)

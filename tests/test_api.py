@@ -136,14 +136,27 @@ def test_stream(client, path, stop):
 
 
 def test_stream_errors(client, monkeypatch):
+    from threading import Event
+    from app.main import events
+
     body = BODY | dict(stream=True)
     assert client.post(URL, json=body | dict(max_tokens=7)).status_code == 400
     with monkeypatch.context() as patch:
+        started = Event()
+
+        async def observe(*args):
+            async for frame in events(*args):
+                yield frame
+                started.set()
+
         def fail(*args):
+            assert started.wait(10)
             raise RuntimeError("private detail")
 
+        patch.setattr("app.main.events", observe)
         patch.setattr("app.token_scheduler.batched_decode_logits", fail)
         response = client.post(URL, json=body)
+        assert started.is_set()
         assert response.status_code == 200 and "inference_error" in response.text
         assert "private detail" not in response.text and response.text.endswith("data: [DONE]\n\n")
     assert client.post(URL, json=body).status_code == 200

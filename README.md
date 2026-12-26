@@ -1,5 +1,25 @@
 # InferX
 
+**Phase 16 — CPU weight-only INT8.** [Math and measurements](docs/walkthrough.md#25-phase-16-weight-only-int8) · [Implementation](app/quantization.py) · [Benchmark](experiments/benchmark_quantization.py)
+
+FP32 stays the default. On cached Qwen, quantizing 168 decoder projections reduced logical model storage from 1,884.59 to 862.00 MiB. Eight greedy IDs matched, but median latency rose from 1.23 to 4.00 seconds. Use INT8 for lower steady-state memory when slower generation is acceptable. Startup still loads FP32. Tested with PyTorch 2.15.0+cpu using a private CPU operator.
+
+After installing the requirements and caching Qwen, run from PowerShell.
+
+```powershell
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+.\.venv\Scripts\python.exe -m app.run_generation --precision int8 --paged --max-new-tokens 8
+.\.venv\Scripts\python.exe -m experiments.benchmark_quantization fp32
+.\.venv\Scripts\python.exe -m experiments.benchmark_quantization int8
+$env:INFERX_PRECISION = "int8"
+.\.venv\Scripts\python.exe -m experiments.smoke_api
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Use the same requests below. Stop with Ctrl+C and set `$env:INFERX_PRECISION = "fp32"` before restarting to restore default serving. The generation CLI takes its own flag.
+
 **Phase 15 — Streaming, cancellation and backpressure.** [Walkthrough](docs/walkthrough.md#24-phase-15-streaming-and-cancellation) · [Routes](app/main.py) · [Engine](app/engine.py) · [Tests](tests/test_api.py) · [HTTP verification](experiments/smoke_api.py)
 
 One FastAPI process loads Qwen2.5-0.5B-Instruct once on CPU FP32. Both OpenAI-style completion routes support JSON or server-sent events (SSE). The scheduler runs up to two sequences and the engine holds eight waiting jobs. Keep it on localhost. There is no authentication or raw request size limit.
@@ -330,7 +350,8 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 13 | Python and C++ integration | Profiled mixed inference and verified opt-in C++ RMSNorm parity and overhead |
 | 14 | API compatibility and serving | Text and chat completions, validation, concurrent requests and offline HTTP parity |
 | 15 | Streaming, cancellation and backpressure | Verified SSE parity, overload, disconnects, shutdown and KV reclamation |
-| 16–17 | Quantization, Intel GPU and NPU feasibility | Compare supported configurations with CPU on quality, latency and memory |
+| 16 | CPU weight-only INT8 | Verified memory, latency, quality probes and streaming |
+| 17 | Intel GPU and NPU feasibility | Compare supported configurations with CPU |
 | 18–19 | Metrics and Next.js dashboard | Display live queue depth, time to first token, output token rate and tail latency |
 | 20–22 | Benchmarking, deployment, CI and final review | Reproduce the service and tests from a clean checkout and publish measured trade-offs |
 

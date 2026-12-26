@@ -1477,3 +1477,76 @@ A test-only gate held the second forward. With one waiting slot occupied by chat
 **Does streaming reduce the number of matrix multiplications?** For the same completed token sequence the work is essentially unchanged. Streaming lets the caller read earlier, and cancellation can avoid future forwards.
 
 **Why measure IDs and text separately?** Byte fragments and special tokens break a one-to-one correspondence. Matching IDs checks generation while matching the reconstructed string checks delivery.
+
+## 25. Phase 16 weight-only INT8
+
+### What changes inside a projection?
+
+Take a token represented by 896 floats. A Qwen query projection has 896 output features. Each output is the dot product of that token with one row of weights, plus a bias. For a batch of hidden states with shape [B,T,K] and weights [N,K], PyTorch computes $Y=XW^T+b$ with shape [B,T,N]. Most of these trained numbers never change during inference. We can store them more compactly.
+
+For output row $i$, pick $s_i=\max_j |W_{ij}|/127$ and use 1 for a zero row. Store
+
+$$q_{ij}=\mathrm{clip}(\mathrm{round}(W_{ij}/s_i),-127,127),\qquad \hat W_{ij}=s_i q_{ij}.$$
+
+Signed bytes also represent -128. Leaving it unused makes the range symmetric around zero. Each row gets its own FP32 scale so a large weight in one row does not coarsen the grid in all other rows. No calibration prompts or training are needed.
+
+For [−1.27, 0.234, 0.50], the step is 0.01. Codes [−127, 23, 50] reconstruct [−1.27, 0.23, 0.50]. With input [1, 2, 3] and zero bias, the result moves from 0.698 to 0.690. Each weight changes by at most half a step up to floating point rounding. The triangle inequality gives $|\Delta y_i|\le s_i\|x\|_1/2$ for fixed input. Later layers receive changed inputs, so this is only a local bound.
+
+### Follow the code
+
+[ModelLoader](../app/model_loader.py) loads the normal FP32 checkpoint and calls [quantize_decoder](../app/quantization.py) only for int8. Each of 24 blocks replaces Q, K, V, attention output, gate, up and down. The original Linear leaves the model. Codes, scales and optional FP32 bias are buffers, meaning tensors owned by the module but absent from model.parameters(). Counting parameters alone would miss the compressed weights.
+
+```python
+# Equivalent reference computation for one converted layer and FP32 input x
+w_hat = layer.codes.float() * layer.scale[:, None]
+reference = torch.nn.functional.linear(x, w_hat, layer.bias)
+```
+
+The production path avoids constructing that full FP32 copy in Python. [project](../app/qkv.py) calls Int8Linear for converted layers. It flattens batch and time into rows, calls torch._weight_int8pack_mm with codes and scales, adds bias and restores the leading dimensions. The private operator may change across PyTorch versions. Use the tested CPU build if unavailable. This is W8A32, with FP32 inputs and outputs. It makes no guarantee about hardware instructions. The tied vocabulary embedding and output head stay shared in FP32, as do norms, attention math and KV storage. The scheduler, sampling rules and HTTP payloads stay unchanged. Choose precision once per server process. Invalid modes fail startup.
+
+### Reproduce from the repository root
+
+Install requirements.txt and cache Qwen/Qwen2.5-0.5B-Instruct first. Use separate processes so one loaded model cannot inflate the other's memory reading.
+
+```powershell
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+$py = ".\.venv\Scripts\python.exe"
+& $py -m pytest -q
+foreach ($mode in "fp32","int8") {
+    & $py -m experiments.benchmark_quantization $mode
+    $env:INFERX_PRECISION = $mode
+    & $py -m experiments.smoke_api
+}
+$env:INFERX_PRECISION = "fp32"
+& $py -m app.run_generation --precision int8 --prefix --max-new-tokens 8
+```
+
+### Offline measurements
+
+Windows, PyTorch 2.15.0+cpu, four threads. [Benchmark](../experiments/benchmark_quantization.py) uses one warmup and five timed dense KV runs on the five-token prompt “The capital of France is”. Greedy generation runs exactly eight steps with EOS stopping disabled. Timing excludes loading and tokenization and ends at the token callback. The first and last timestamps are summarized independently.
+
+| Metric | FP32 | INT8 |
+|---|---:|---:|
+| Logical model MiB | 1884.59 | 862.00 |
+| Warm process RSS MiB | 2286.86 | 1290.36 |
+| Median first ID ms | 213.34 | 1849.52 |
+| Median eight IDs ms | 1232.90 | 3998.71 |
+| Mean next-token loss in nats | 3.2350 | 3.1440 |
+
+Logical bytes count unique parameters plus converted buffers. RSS is one process working-set snapshot after generation, including runtime and allocator effects. Neither measures peak memory. Conversion starts from FP32 and needs temporary tensors. Disk checkpoint size is unchanged.
+
+Both runs gave [12095, 13, 1084, 374, 279, 7772, 3283, 304], decoding to “ Paris. It is the largest city in”. For a second check, feed the same true prefixes to both models on four short sentences about Paris, freezing, triangles and Python. At position t compare logits to token t+1. Average $-\log p(x_{t+1}|x_{\le t})$ over 23 targets. Top predictions agreed on 21/23. A lower loss here cannot establish a general quality improvement. A tiny change near a tie can flip the winner and change every later prefix.
+
+The [HTTP smoke test](../experiments/smoke_api.py) used concurrent JSON and SSE requests. INT8 matched dense INT8 on text [12095, 13, 1084, 374] and chat [17, 488, 220, 17]. The four-token chat excerpt “2 + 2” is incomplete. Overload returned 503, disconnect stopped generation after two IDs, the queued chat succeeded and all 256 blocks were free. This checks delivery and cleanup. It does not measure sustained throughput.
+
+### Interview practice
+
+**Why only 54% less logical memory?** A converted matrix approaches fourfold compression, but the shared vocabulary matrix alone occupies about 520 MiB and remains FP32. Scales also cost four bytes per output row.
+
+**Why was INT8 slower?** Moving fewer bytes only helps if it saves more time than conversion and kernel costs add. The first token was particularly expensive. Profiling would be needed to isolate the cause. Keep FP32 for latency on this setup.
+
+**Can this increase KV capacity automatically?** No. The same FP32 pages are allocated. More blocks would require a separate pool sizing change and memory measurements.
+
+**Why test both logits and generated IDs?** Greedy decoding discards every score except the winner. Teacher forcing exposes distribution changes while keeping the input fixed.

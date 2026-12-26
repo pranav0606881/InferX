@@ -23,9 +23,10 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--max-new-tokens", type=int, default=4)
     parser.add_argument("--prompt", default="The capital of France is")
+    parser.add_argument("--precision", choices=("fp32", "int8"), default="fp32")
     args = parser.parse_args()
     sampling = Sampling(args.temperature, args.top_k, args.top_p)
-    loader = ModelLoader()
+    loader = ModelLoader(precision=args.precision)
     if not loader.load_model():
         raise SystemExit(1)
 

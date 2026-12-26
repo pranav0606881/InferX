@@ -1,7 +1,13 @@
 """Qwen projections before rotary position encoding."""
 
 
+from .quantization import Int8Linear
+
+
 def project(x, layer):
+
+    if isinstance(layer, Int8Linear):
+        return layer(x)
     # Each row of the trained weight matrix produces one output feature.
     output = x @ layer.weight.T
     if layer.bias is not None:
