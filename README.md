@@ -1,5 +1,22 @@
 # InferX
 
+**Phase 18 — Live inference metrics.** [Walkthrough](docs/walkthrough.md#27-phase-18-live-inference-metrics) · [Collector](app/metrics.py) · [Engine](app/engine.py) · [HTTP check](experiments/smoke_api.py)
+
+Poll `GET /metrics` once a second from the Phase 19 dashboard server. One JSON snapshot reports waiting and active jobs, first-token and completion times, output IDs per second, outcomes and KV block use. Empty percentiles are null. Counters reset with the engine. Use one worker for a consistent view.
+
+149 tests passed. Offline CPU FP32 HTTP verification recorded five completed jobs, one cancellation, one overload and 22 output IDs. All 256 blocks were free afterward. Median completion was 63.50 s in this unusually slow run with overlapping tests. Treat this as a correctness check. **Why count cancelled tokens?** They consumed compute even when the client left.
+
+With dependencies installed and Qwen cached, run in PowerShell.
+
+```powershell
+$env:HF_HUB_OFFLINE="1"
+$env:OMP_NUM_THREADS="4"
+$env:MKL_NUM_THREADS="4"
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+In another terminal run `Invoke-RestMethod http://127.0.0.1:8000/metrics | ConvertTo-Json -Depth 4`. The [walkthrough](docs/walkthrough.md#27-phase-18-live-inference-metrics) includes a request, verification commands and measured results.
+
 **Phase 17 — Intel GPU and NPU feasibility.** [Walkthrough and results](docs/walkthrough.md#26-phase-17-intel-gpu-and-npu-feasibility) · [Backend](app/intel.py) · [Benchmark](experiments/benchmark_intel.py) · [Tests](tests/test_intel.py)
 
 Intel Arc and AI Boost both ran the full offline Qwen2.5-0.5B-Instruct forward pass. OpenVINO reported GPU.0 and NPU.0 respectively. All four modes generated the same eight IDs. Each Intel device agreed with CPU FP32 on 22 of 23 teacher-forced predictions.
@@ -376,7 +393,8 @@ Use [LLVM-MinGW 20240619](https://github.com/mstorsjo/llvm-mingw/releases/tag/20
 | 15 | Streaming, cancellation and backpressure | Verified SSE parity, overload, disconnects, shutdown and KV reclamation |
 | 16 | CPU weight-only INT8 | Verified memory, latency, quality probes and streaming |
 | 17 | Intel GPU and NPU feasibility | Verified offline Qwen on Arc and AI Boost against FP32 and INT8 CPU controls |
-| 18–19 | Metrics and Next.js dashboard | Display live queue depth, time to first token, output token rate and tail latency |
+| 18 | Inference metrics | JSON snapshots, streaming, overload, disconnect and cache recovery |
+| 19 | Next.js dashboard | Plot the live metrics and distinguish idle from unavailable |
 | 20–22 | Benchmarking, deployment, CI and final review | Reproduce the service and tests from a clean checkout and publish measured trade-offs |
 
 Potential follow-ups include speculative decoding, chunked prefill, SIMD, custom kernels and distributed serving. Prioritize them when profiling identifies a specific bottleneck.

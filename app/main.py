@@ -59,6 +59,15 @@ async def health():
     return {"status": "ok", "model": MODEL}
 
 
+@app.get("/metrics")
+async def metrics():
+    engine = app.state.engine
+    if engine is None:
+        return error(503, "Model unavailable", code="unavailable")
+    return JSONResponse(engine.metrics.snapshot(len(engine.queue)),
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.get("/v1/models")
 async def models():
     return {"object": "list", "data": [

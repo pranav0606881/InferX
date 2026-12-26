@@ -40,6 +40,22 @@ def client(monkeypatch, model):
     assert not engine.scheduler.pending and engine.scheduler.pool.available == 256
 
 
+def test_metrics(client):
+    initial = client.get("/metrics")
+    assert initial.headers["cache-control"] == "no-store"
+    assert initial.json()["latency_ms"]["p95"] is None
+    reply = client.post(URL, json=BODY).json()
+    with client.stream("POST", URL, json=dict(BODY, stream=True)) as response:
+        assert b"[DONE]" in response.read()
+    data = client.get("/metrics").json()
+    assert data["outcomes"]["completed"] == 2
+    assert data["ttft_ms"]["count"] == data["latency_ms"]["count"] == 2
+    assert data["output_tokens"] >= reply["usage"]["completion_tokens"] + 1
+    assert data["active_requests"] == data["queue_depth"] == 0
+    assert data["kv_cache"] == dict(total_blocks=256, used_blocks=0,
+                                    reserved_blocks=0, utilization=0)
+
+
 def test_routes(client):
     assert client.get("/health").json()["status"] == "ok"
     assert client.get("/v1/models").json()["data"][0]["id"] == MODEL
@@ -103,6 +119,7 @@ def test_unavailable(monkeypatch):
     monkeypatch.setattr(Engine, "load", fail)
     with TestClient(app) as http:
         assert http.get("/health").status_code == 503
+        assert http.get("/metrics").status_code == 503
         assert http.post(URL, json=BODY).status_code == 503
 
 

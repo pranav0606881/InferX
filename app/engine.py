@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from .generation import stop_ids
+from .metrics import Metrics
 from .model_loader import ModelLoader
 from .paged_cache import PagedPool
 from .sampling import Sampling
@@ -39,7 +40,11 @@ class Unavailable(Exception):
 
 
 class Job:
-    def __init__(self, request, capacity, stream):
+    def __init__(self, request, capacity, stream, metrics):
+        self.metrics = metrics
+        self.start = metrics.clock()
+        self.observed = 0
+        self.finished = False
         self.stream = stream
         self.request = request
         self.output = asyncio.Queue(capacity)
@@ -53,6 +58,9 @@ class Job:
         return item
 
     def fail(self, exc):
+        outcome = {InvalidPrompt: "invalid", SlowConsumer: "slow_consumer",
+                   Unavailable: "unavailable"}.get(type(exc), "failed")
+        self.metrics.finish(self, outcome)
         while not self.output.empty():
             self.output.get_nowait()
         self.output.put_nowait(exc)
@@ -78,6 +86,7 @@ class Engine:
         self.tokenizer = tokenizer
 
         pool = PagedPool(model, 256)
+        self.metrics = Metrics(pool.available)
         self.context = min(2048, model.config.max_position_embeddings)
         self.scheduler = TokenScheduler(pool, 2, stop_ids(model),
                                         token_budget=64, chunk_size=32)
@@ -115,10 +124,12 @@ class Engine:
     @asynccontextmanager
     async def submit(self, key, request, *, stream=True):
         if not self.running:
+            self.metrics.outcomes["unavailable"] += 1
             raise Unavailable()
         if len(self.queue) >= self.waiting:
+            self.metrics.outcomes["overloaded"] += 1
             raise Overloaded()
-        job = Job(request, self.buffer, stream)
+        job = Job(request, self.buffer, stream, self.metrics)
         self.queue[key] = job
         self.wake.set()
         try:
@@ -126,6 +137,7 @@ class Engine:
         finally:
             self.queue.pop(key, None)
             job.cancelled = True
+            self.metrics.finish(job, "cancelled")
 
     async def generate(self, key, request):
         async with self.submit(key, request, stream=False) as job:
@@ -149,12 +161,22 @@ class Engine:
 
     async def _run(self):
         live = {}
+        metrics = self.metrics
+
+        def cache_usage():
+            metrics.used = metrics.capacity - self.scheduler.pool.available
+            metrics.reserved = self.scheduler.reserved
+
         def retire(key, error=None):
             job, _, _ = live.pop(key)
+            metrics.active -= 1
             if key in self.scheduler.pending:
                 self.scheduler.cancel(key)
+            cache_usage()
             if error is not None:
                 job.fail(error)
+            else:
+                metrics.finish(job, "cancelled" if job.cancelled else "completed")
 
         while self.running:
             if not live and not self.queue:
@@ -167,11 +189,14 @@ class Engine:
                     break
                 key = next(iter(self.queue))
                 job = self.queue.pop(key)
+                metrics.active += 1
                 try:
                     state, length = await asyncio.to_thread(self._submit, key, job.request)
                     live[key] = job, state, length
                 except Exception as exc:
+                    metrics.active -= 1
                     job.fail(exc)
+                cache_usage()
             for key, (job, _, _) in list(live.items()):
                 if job.cancelled:
                     retire(key)
@@ -179,11 +204,13 @@ class Engine:
                 continue
             try:
                 await asyncio.to_thread(self.scheduler.step)
+                cache_usage()
             except Exception as exc:
                 for key in list(live):
                     retire(key, exc)
                 continue
             for key, (job, state, length) in list(live.items()):
+                metrics.observe(job, len(state.generated_ids))
                 if job.cancelled:
                     retire(key)
                     continue

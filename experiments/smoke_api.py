@@ -30,6 +30,14 @@ def main():
             with urlopen(base + "/health", timeout=10) as response:
                 print(json.load(response))
             engine = app.state.engine
+
+            def snapshot():
+                with urlopen(base + "/metrics", timeout=5) as response:
+                    data = json.load(response)
+                    print(data)
+                    return data
+
+            assert snapshot()["output_tokens"] == 0
             model = engine.scheduler.pool.model
             tok = engine.tokenizer
             seen = {}
@@ -99,6 +107,7 @@ def main():
                 assert reply["usage"]["prompt_tokens"] == batch.input_ids.size(1)
                 assert reply["usage"]["completion_tokens"] == len(ids)
                 print(reply["object"], ids, repr(text), reply["usage"])
+            assert snapshot()["latency_ms"]["count"] == 4
             # Pause the second forward so disconnect and overload are deterministic.
             gate, entered, cancelled = Event(), Event(), Event()
             cancel = scheduler.cancel
@@ -133,6 +142,9 @@ def main():
                             assert json.load(exc)["error"]["code"] == "overloaded"
                         else:
                             raise AssertionError("Expected overload")
+                        busy = snapshot()
+                        assert busy["queue_depth"] == busy["active_requests"] == 1
+                        assert busy["kv_cache"]["used_blocks"] > 0
                 finally:
                     gate.set()
                 assert cancelled.wait(30)
@@ -140,6 +152,11 @@ def main():
             assert len(seen[first["id"]]) < 64
             assert not engine.queue and scheduler.reserved == 0
             assert scheduler.pool.available == 256 and not scheduler.pending
+            final = snapshot()
+            assert final["outcomes"]["completed"] == 5
+            assert final["outcomes"]["cancelled"] == final["outcomes"]["overloaded"] == 1
+            assert final["output_tokens"] == sum(map(len, seen.values()))
+            assert final["kv_cache"]["used_blocks"] == final["active_requests"] == 0
             print("503, disconnect after", len(seen[first["id"]]), "generated IDs, queued chat OK, 256 free")
         finally:
             server.should_exit = True

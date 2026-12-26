@@ -1,5 +1,7 @@
 # InferX · Code walkthrough
 
+[Phase 18 live inference metrics](#27-phase-18-live-inference-metrics)
+
 [Phase 17 Intel GPU and NPU](#26-phase-17-intel-gpu-and-npu-feasibility) · [Phase 16 CPU INT8](#25-phase-16-weight-only-int8)
 
 [Phase 15 streaming and cancellation](#24-phase-15-streaming-and-cancellation)
@@ -1637,3 +1639,88 @@ The INT8 repeat took 119.19 seconds per eight IDs versus 95.08 seconds during ov
 **Why keep CPU serving?** Each eight-ID run here processes $8\times16=128$ token positions. With a five-token prompt and KV reuse, only $5+7=12$ positions need new projections. The static path also returns all vocabulary scores for every row. A serving experiment should keep KV state on device, return only needed scores and test cancellation, concurrency and tail latency before changing the default.
 
 **Does agreement imply equal quality?** Greedy decoding asks only which logit wins. Teacher forcing measures the probability assigned to each true next token under identical prefixes. We average $-\log p(y_t\mid x_{<t})$ over 23 targets, weighting each token equally. One flipped winner can coexist with a tiny loss difference. Four sentences cannot establish general model quality.
+
+## 27. Phase 18 live inference metrics
+
+Phase 17 timed a fixed workload. A running service has a different problem. If a user waits two seconds for an answer, how much time passed before generation started producing IDs? Was another request waiting? Did the engine have cache space left? A snapshot gives us clues. It cannot prove which operation caused a delay.
+
+### Follow one request
+
+Start the server using the [README](../README.md). In a second PowerShell window run the following.
+
+~~~powershell
+$base = "http://127.0.0.1:8000"
+$body = @{
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    prompt = "The capital of France is"
+    max_tokens = 4
+    temperature = 0
+} | ConvertTo-Json
+Invoke-RestMethod "$base/v1/completions" -Method Post -ContentType "application/json" -Body $body
+Invoke-RestMethod "$base/metrics" | ConvertTo-Json -Depth 4
+~~~
+
+1. [CompletionResponse](../app/main.py) passes the validated request to the engine. Both regular and streaming calls enter [Engine.submit](../app/engine.py). A full waiting queue increments `overloaded` immediately. Otherwise a Job records a monotonic start time and joins the queue. A monotonic clock measures elapsed time even if someone changes the system date.
+2. The worker removes the job from the queue and counts it as active, including tokenization. The default engine allows eight waiting and two active. Prefill processes the prompt in chunks. An unfinished chunk can yield zero IDs.
+3. After each successful scheduler step the event loop compares the generated list length with the previous observation. For lengths 0, 1, 2, 3, 4 the increments are 0, 1, 1, 1, 1. Only the first positive change records time to first token (TTFT). An EOS ID counts, a chat role frame does not. A partial Unicode character may need another ID before the client sees text.
+4. When publication of the final result succeeds, the worker records completion latency. This includes waiting, tokenization, prefill, decoding and final text conversion. It excludes HTTP parsing and subsequent socket delivery. A disconnect before completion marks the job cancelled. A running forward can still produce IDs before cleanup. A disconnect after completion cannot undo the completed outcome.
+5. [Metrics](../app/metrics.py) keeps a finished flag on each job so context cleanup cannot count a second outcome. Scheduler work runs in a thread. Only the event loop updates metrics, copying cache counts at safe boundaries. During a forward, the endpoint returns the previous cache observation without waiting for the model.
+
+### Read the JSON
+
+| Field | Interpretation |
+|---|---|
+| queue_depth, active_requests | Waiting jobs and occupied worker slots. A cancelled slot may remain occupied until a forward returns. |
+| output_tokens | Lifetime generated IDs observed after successful steps, including partial work. |
+| output_tokens_per_second | Sum of IDs in the current monotonic second and previous nine divided by ten. The partial second makes this approximate. Startup is zero padded and idle buckets expire on reads too. |
+| ttft_ms | Last 1,024 first-ID observations, including jobs that later fail or disconnect. |
+| latency_ms | Last 1,024 successful jobs. Each timing object has count, p50, p95 and p99. Empty values are null. |
+| outcomes | Lifetime completed, cancelled, overloaded, invalid (engine prompt rejection), failed, unavailable and slow_consumer counts. HTTP schema errors and unknown models never enter the engine. |
+| kv_cache | total_blocks, used_blocks, reserved_blocks and utilization (used / total). Reservations budget future growth. Never add them to physical usage. The pool storage is preallocated, so freeing a block need not reduce process memory. |
+
+**Worked example, illustrative only.** A job joins at 1.00 s, produces its first ID at 1.25 s and finishes at 2.25 s. TTFT is 250 ms and latency is 1,250 ms. Four IDs alone in the ten buckets give 0.4 IDs/s. The same request's post-first-token rate is (4 − 1) / (2.25 − 1.25) = 3 IDs/s. That second number answers a different question from aggregate service throughput.
+
+For sorted durations [100, 120, 140, 900] ms the nearest rank is ceil(p × n / 100), counting from one. p50 selects item 2 (120 ms), p95 and p99 select item 4 (900 ms). Sorting two bounded copies on each poll keeps the generation path simple. At high scrape rates consider histograms. Percentiles cannot be averaged across workers.
+
+### Verify offline
+
+~~~powershell
+$py = ".\.venv\Scripts\python.exe"
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+& $py -m pytest -q
+& $py -m experiments.smoke_api
+~~~
+
+[Clock tests](../tests/test_metrics.py) control elapsed time without sleeping. [API tests](../tests/test_api.py) use a small model. The [HTTP experiment](../experiments/smoke_api.py) starts its own loopback server on a free port, checks concurrent text and chat responses against dense cached generation, repeats with SSE, then pauses a forward and reduces waiting capacity to one to force overload and cancellation.
+
+### Observed results
+
+Windows, Python 3.13.14, cached Qwen2.5-0.5B-Instruct, CPU FP32, four OpenMP and MKL threads. All 149 tests passed in 151.78 s. The HTTP run overlapped the suite. The five-ID text prompt produced [12095, 13, 1084, 374] (" Paris. It is"). The 37-ID templated chat asking "What is 2 + 2?" produced [17, 488, 220, 17] ("2 + 2"). The four-token limit truncates the answer. Regular, streamed and dense cached IDs agreed.
+
+| Snapshot | Waiting / active | Output IDs | IDs/s | Used / reserved blocks |
+|---|---:|---:|---:|---:|
+| Startup | 0 / 0 | 0 | 0 | 0 / 0 |
+| After four jobs and dense checks | 0 / 0 | 16 | 0 | 0 / 0 |
+| Paused after overload | 1 / 1 | 17 | 0.1 | 1 / 5 |
+| After queued chat | 0 / 0 | 22 | 0.1 | 0 / 0 |
+
+The paused stream used 1/256 = 0.390625% of the pool. The excess request got HTTP 503 with Retry-After. The disconnected stream generated two IDs. Five successes × four IDs plus those two equals the scheduler total of 22. All 256 blocks returned. The dense comparison took long enough for the first 16 IDs to age out of the rate window.
+
+| Final metric | Samples | p50 ms | p95 ms | p99 ms |
+|---|---:|---:|---:|---:|
+| TTFT | 6 | 30038.19 | 49279.14 | 49279.14 |
+| Completion | 5 | 63496.20 | 84862.83 | 84862.83 |
+
+Client text SSE first frame / total took 3,930 / 45,259 ms and chat took 36,891 / 63,501 ms. This run was unusually slow. The cause is unresolved. Concurrent testing, different prompt sizes and an intentional pause make these poor speed estimates. We did not isolate instrumentation overhead. Repeat under controlled load in the benchmarking phase.
+
+### Dashboard and interview practice
+
+Poll GET /metrics from the Next.js server once per second with caching disabled. Plot utilization multiplied by 100. Show missing percentiles as “no samples” and HTTP 503 as unavailable. Keep the last good reading marked stale on connection errors. Short spikes can fall between polls. The endpoint is local JSON with no prompt text or request IDs. Protect access before external deployment.
+
+**Why six TTFTs but five completions?** The cancelled stream produced its first ID. The overloaded request never entered the queue. Showing outcomes beside successful latency exposes dropped work.
+
+**Why can the queue grow with low cache use?** The worker can be busy computing with both active slots occupied. Increasing cache capacity alone cannot remove that constraint.
+
+**Why use in-memory JSON?** One worker and a local dashboard need no storage service. Restarts lose history and multiple workers report separate views. Use an external collector and mergeable histogram buckets for fleet-wide reporting.
