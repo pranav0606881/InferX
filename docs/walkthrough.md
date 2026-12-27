@@ -1933,7 +1933,7 @@ An image packages files and startup instructions. A container is a running insta
 
 The root build installs CPU PyTorch first, then the pinned Python requirements. The [dashboard build](../dashboard/Dockerfile) installs the npm lockfile, compiles Next.js and removes development dependencies. Both services run as non-root users. Each build context uses an allowlist so local secrets, model weights, build outputs and Windows dependencies stay outside the images. Base image tags and indirect Python dependencies can change. For byte-level repeatability, lock image digests and all dependency hashes too.
 
-For a fresh machine with Python dependencies installed and internet access, populate the standard cache once. Skip this step if the model is already cached. This revision matches the Windows check.
+For a fresh machine with Python dependencies installed and internet access, populate the standard cache once. Skip this step if the model is already cached.
 
 ```powershell
 Remove-Item Env:HF_HUB_OFFLINE -ErrorAction SilentlyContinue
@@ -1979,5 +1979,11 @@ Pop-Location
 ```
 
 **Why test beyond health?** A tokenizer can load successfully and produce an empty prompt. Sending a real request caught that exact problem in the first CI fixture.
+
+**Why check the mount separately?** The initial Linux run built both images and passed 152 tests with six skips, then failed to open model.safetensors. The runner creates the disposable model under its own user ID. CI grants read access to that fixture and checks loading as the API user before waiting for Compose. To diagnose your own cache without changing permissions, use the following command.
+
+```powershell
+docker compose run --rm --no-deps api python -c "from app.model_loader import ModelLoader; assert ModelLoader().load_model()"
+```
 
 **What remains before public deployment?** Authentication, transport security, access controls for prompts, resource limits and sustained capacity testing need separate design. Keep the current ports local.
