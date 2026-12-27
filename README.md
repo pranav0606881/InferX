@@ -25,6 +25,8 @@ docker compose down
 
 Both published ports bind to IPv4 loopback. Keep this unauthenticated demo local. Windows verification passed 158 Python tests, three dashboard unit tests, the production Next.js build and a real offline Qwen browser check. Docker was unavailable on the Windows host. [Actions](https://github.com/pranav0606881/InferX/actions) builds both images and exercises a tiny untrained model.
 
+[Verified Linux run](https://github.com/pranav0606881/InferX/actions/runs/52064951427) · Both images built, 152 Python tests passed and six optional native tests skipped. Both containers became healthy. One chat request succeeded and the dashboard, load results, streaming and metrics checks passed.
+
 ## Phase 20 — Inference performance benchmarks
 
 [Measured report](docs/benchmarks/phase20.md) · [Raw trials](docs/benchmarks/phase20.json) · [Walkthrough](docs/walkthrough.md#29-phase-20-inference-performance-benchmarks) · [Runner](experiments/benchmark_serving.py) · [Tests](tests/test_benchmark_serving.py)

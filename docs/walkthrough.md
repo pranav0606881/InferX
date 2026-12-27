@@ -1987,3 +1987,7 @@ docker compose run --rm --no-deps api python -c "from app.model_loader import Mo
 ```
 
 **What remains before public deployment?** Authentication, transport security, access controls for prompts, resource limits and sustained capacity testing need separate design. Keep the current ports local.
+
+### Verified container result
+
+[GitHub Actions run 52064951427](https://github.com/pranav0606881/InferX/actions/runs/52064951427) passed at `f986977`. Both images built. Linux pytest reported 152 passed and six skipped in 3.90 seconds. The API user loaded the fixture successfully. Both services became healthy, the load client reported one success and zero failures, and the smoke check confirmed the homepage, response snapshot, streaming finish event, [DONE] and increased output tokens through the dashboard proxy. Compose cleanup succeeded. The fixture's speed has no bearing on the Phase 20 benchmark.
