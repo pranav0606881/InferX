@@ -1,5 +1,30 @@
 # InferX
 
+## Phase 21 — Local deployment and continuous integration
+
+[Deployment walkthrough](docs/walkthrough.md#30-phase-21-local-deployment-and-continuous-integration) · [Compose](compose.yaml) · [CI](.github/workflows/ci.yml)
+
+Use Docker Desktop with Linux containers and Compose v2. From the repository root in PowerShell, point to the **repository cache** containing `refs` and `snapshots`. The first image build needs network access. Inference uses cached Qwen offline.
+
+```powershell
+$env:INFERX_MODEL_CACHE = "$HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct"
+Get-Content "$env:INFERX_MODEL_CACHE/refs/main"
+docker compose config --quiet
+docker compose up --build -d --wait --wait-timeout 210
+Invoke-RestMethod http://127.0.0.1:8000/health
+Start-Process http://127.0.0.1:3000
+```
+
+To refresh **LLM Responses**, run the following in the same shell. This replaces the previous local load-test snapshot. Save it first if needed.
+
+```powershell
+.\.venv\Scripts\python.exe load_test.py --requests 1 --workers 1 --max-tokens 4
+.\.venv\Scripts\python.exe -m experiments.smoke_compose
+docker compose down
+```
+
+Both published ports bind to IPv4 loopback. Keep this unauthenticated demo local. Windows verification passed 158 Python tests, three dashboard unit tests, the production Next.js build and a real offline Qwen browser check. Docker was unavailable on the Windows host. [Actions](https://github.com/pranav0606881/InferX/actions) builds both images and exercises a tiny untrained model.
+
 ## Phase 20 — Inference performance benchmarks
 
 [Measured report](docs/benchmarks/phase20.md) · [Raw trials](docs/benchmarks/phase20.json) · [Walkthrough](docs/walkthrough.md#29-phase-20-inference-performance-benchmarks) · [Runner](experiments/benchmark_serving.py) · [Tests](tests/test_benchmark_serving.py)

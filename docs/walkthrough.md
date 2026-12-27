@@ -1903,3 +1903,81 @@ All 158 Python tests and three dashboard unit tests passed. [Phase 20 tests](../
 **Why measure first text separately from the first ID?** Some IDs produce no immediately displayable text. The client includes HTTP setup, serialization and receipt. The engine can only observe its internal events.
 
 **Why publish raw samples?** They make medians, tail ranks and failed requests auditable. They also reveal variation that a single speedup ratio hides.
+
+## 30. Phase 21 Local deployment and continuous integration
+
+Phase 20 measured one machine. Phase 21 packages the same serving path so someone else can start it and check the interfaces. Start with the [PowerShell commands](../README.md#phase-21--local-deployment-and-continuous-integration).
+
+### Follow one request
+
+```text
+Windows host                            Compose network
+load_test.py  -> 127.0.0.1:8000  -----> api (FastAPI, one CPU engine)
+     |                                     ^              ^
+     v                                     |              | read-only
+build/load_test.json                       | /metrics     Qwen cache
+     | read-only                           |
+     +-------------------------------> dashboard (Next.js)
+browser       -> 127.0.0.1:3000  ---------^
+```
+
+1. The [API image](../Dockerfile) starts one Uvicorn worker. FastAPI calls Engine.load during startup. One process owns the weights, scheduler, KV pool and counters. Extra workers would each allocate another model and split the metrics. Four OpenMP and MKL threads control CPU math independently of the worker count.
+2. Compose waits for HTTP 200 from /health. A running process can still return 503 when model loading fails. Next.js then starts and its health check fetches /api/metrics, testing the proxy as well as the web server.
+3. The browser calls the same origin for metrics. Inside Next.js, INFERX_API_URL points to http://api:8000 because Compose resolves service names. Inside the dashboard, localhost means the dashboard itself. Both servers listen on all interfaces inside their containers so port forwarding works. Only 127.0.0.1 is published on Windows.
+4. [load_test.py](../load_test.py) sends chat requests directly to FastAPI and replaces the JSON snapshot after each result. The dashboard reads ../build/load_test.json from /srv/dashboard. Mounting the directory keeps file replacements visible. The dashboard can read all of build, so keep sensitive files out of it. Anyone with local access to the dashboard can see prompts and answers.
+5. Streaming clients connect directly to /v1/completions or /v1/chat/completions. Each server-sent event carries a piece of JSON until the final [DONE] marker. No dashboard proxy buffers that path.
+
+### Images, files and offline operation
+
+An image packages files and startup instructions. A container is a running instance. Compose describes how the two instances connect. A bind mount makes a host directory visible inside a container. Taking the stack down leaves host files intact.
+
+The root build installs CPU PyTorch first, then the pinned Python requirements. The [dashboard build](../dashboard/Dockerfile) installs the npm lockfile, compiles Next.js and removes development dependencies. Both services run as non-root users. Each build context uses an allowlist so local secrets, model weights, build outputs and Windows dependencies stay outside the images. Base image tags and indirect Python dependencies can change. For byte-level repeatability, lock image digests and all dependency hashes too.
+
+For a fresh machine with Python dependencies installed and internet access, populate the standard cache once. Skip this step if the model is already cached. This revision matches the Windows check.
+
+```powershell
+Remove-Item Env:HF_HUB_OFFLINE -ErrorAction SilentlyContinue
+.\.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen2.5-0.5B-Instruct', revision='main', allow_patterns=['*.json','*.safetensors','merges.txt'])"
+$env:HF_HUB_OFFLINE = "1"
+$env:INFERX_MODEL_CACHE = "$HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct"
+Get-Content "$env:INFERX_MODEL_CACHE/refs/main"
+```
+
+Windows used revision `7ae557604adf67be50417f59c2c2f167def9a775`. The upstream main branch can move. Keep a copy of the complete repository cache for repeat runs. With a custom Hugging Face cache, set INFERX_MODEL_CACHE to that model's directory. Include blobs when snapshots contain links. Compose mounts only this repository under /hub. The API uses HF_HUB_OFFLINE=1. After building both images, use `docker compose up -d --no-build --pull never --wait` for an offline restart.
+
+### Inspect and troubleshoot
+
+```powershell
+docker compose ps
+docker compose logs --tail 80 api dashboard
+Invoke-RestMethod http://127.0.0.1:8000/metrics
+Invoke-RestMethod http://127.0.0.1:3000/api/metrics
+Invoke-RestMethod http://127.0.0.1:3000/api/load-test
+```
+
+- If Docker is missing, install or start Docker Desktop with Linux containers. If a port is occupied, stop the earlier local server. The load client expects port 8000.
+- For missing mounts or 503, check the cache variable in the current shell, Docker file sharing, cache permissions and the revision under snapshots. Check Docker memory limits if the process exits during load. Recreate the API after correcting the cache.
+- If direct metrics work but the dashboard fails, inspect the service URL and dashboard logs. A null load-test response is normal until the first snapshot. Run the load client from this checkout. Four output tokens test wiring and usually truncate the reply. Try 128 for readable answers.
+
+### Verification and CI
+
+The [workflow](../.github/workflows/ci.yml) runs on pushes and pull requests with read-only repository access. It tests the dashboard, builds both images, runs pytest inside the API image with the checkout mounted, and creates a [tiny random Qwen](../experiments/ci_model.py) in the runner's ignored build directory. Linux skips optional Windows DLL tests when that library is absent. The [integration check](../experiments/smoke_compose.py) verifies the home page, a completed chat result, streaming termination and increased output tokens via the metrics proxy. Failure logs aid diagnosis and cleanup runs even on failures. Nothing is published or deployed to a cloud endpoint.
+
+Windows verification used Python 3.13.14 and Node 22.20.0. All 158 Python tests passed in 113.11 seconds. All three dashboard tests and the production build passed. The live Edge test with FP32 Qwen recorded four tokens, 521.23 ms to first token, 918.04 ms to completion and zero used or reserved KV blocks afterward. This is one functional sample. Docker was unavailable locally. The tiny model checks integration only and cannot measure language quality or real-model memory use.
+
+```powershell
+$env:HF_HUB_OFFLINE = "1"
+$env:OMP_NUM_THREADS = "4"
+$env:MKL_NUM_THREADS = "4"
+.\.venv\Scripts\python.exe -m pytest -q
+Push-Location dashboard
+npm.cmd ci
+npm.cmd test
+npm.cmd run build
+Pop-Location
+.\.venv\Scripts\python.exe -m experiments.smoke_dashboard
+```
+
+**Why test beyond health?** A tokenizer can load successfully and produce an empty prompt. Sending a real request caught that exact problem in the first CI fixture.
+
+**What remains before public deployment?** Authentication, transport security, access controls for prompts, resource limits and sustained capacity testing need separate design. Keep the current ports local.
