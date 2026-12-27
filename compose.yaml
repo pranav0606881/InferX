@@ -1,0 +1,38 @@
+services:
+  api:
+    image: inferx-api:local
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      INFERX_PRECISION: fp32
+    volumes:
+      - type: bind
+        source: ${INFERX_MODEL_CACHE:?Set INFERX_MODEL_CACHE to the Qwen repository cache}
+        target: /hub/models--Qwen--Qwen2.5-0.5B-Instruct
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      start_period: 120s
+      interval: 5s
+      timeout: 5s
+      retries: 6
+  dashboard:
+    build: ./dashboard
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      INFERX_API_URL: http://api:8000
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./build:/srv/build:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/metrics').then(r=>process.exit(r.ok?0:1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+

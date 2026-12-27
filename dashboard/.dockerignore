@@ -1,0 +1,10 @@
+**
+!package.json
+!package-lock.json
+!next.config.mjs
+!app/
+!app/**/*.js
+!app/*.jsx
+!app/*.css
+!lib/
+!lib/*.mjs

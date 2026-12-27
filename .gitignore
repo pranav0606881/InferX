@@ -20,6 +20,11 @@ env/
 Thumbs.db
 
 # Build and distribution files
+*.safetensors
+*.gguf
+*.pt
+*.pth
+.cache/
 build/
 dist/
 node_modules/
