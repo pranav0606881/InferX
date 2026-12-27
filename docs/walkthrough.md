@@ -1,32 +1,18 @@
-# InferX · Code walkthrough
+# InferX implementation guide
 
-[Phase 20 performance benchmarks](#29-phase-20-inference-performance-benchmarks)
+[Project overview](../README.md) · [Engineering log](engineering-log.md) · [Troubleshooting](troubleshooting.md)
 
-[Phase 19 monitoring dashboard](#28-phase-19-nextjs-monitoring-dashboard)
+This guide follows the implementation from small concurrency experiments to a working inference service. Sections 1–8 retain the original Hindi and English study notes. Later sections cover the engine and deployment in English. Earlier code examples describe the version under discussion.
 
-[Phase 18 live inference metrics](#27-phase-18-live-inference-metrics)
-
-[Phase 17 Intel GPU and NPU](#26-phase-17-intel-gpu-and-npu-feasibility) · [Phase 16 CPU INT8](#25-phase-16-weight-only-int8)
-
-[Phase 15 streaming and cancellation](#24-phase-15-streaming-and-cancellation)
-
-[Phase 14 HTTP serving](#23-phase-14-http-serving)
-
-[Phase 13 Python and C++ integration](#22-phase-13-python-and-c-integration)
-
-[Phase 12.5 mixed batching](#21-phase-125-mixed-batching)
-
-[Phase 12 continuous batching](#20-phase-12-continuous-batching)
-
-[Phase 5.4 QKV](#12-phase-54-qkv-projections) · [Phase 5.3 RMSNorm](#11-phase-53-rmsnorm)
-
-[Phase 5.2](#10-phase-52-tokenization-and-tensors) | **Phase 5.1** · [One-minute revision](#9-phase-51-inspecting-qwen) · [Configuration](#read-the-inspector) · [Transformer](#inside-one-decoder-layer) · [Memory](#count-the-parameters) · [Next token](#from-logits-to-text) · [Self-check](#quick-self-check)
-
-[Project status](../README.md) · [Run commands and measurements](../README.md#phase-4-experiment-log) · [Roadmap](../README.md#milestone-roadmap)
-
-**Sabse pehle ek distinction.** Day 3 tak humne model ko memory mein load kiya tha. Phase 4 mein hum alag programs se study kar rahe hain ki multiple tasks kaise schedule hote hain. Abhi benchmark chalane par Qwen load nahi hota. Isliye 33 ms mein prime counting complete hone ka matlab 33 ms mein AI response milna nahi hai.
-
-Source aur guide ko side by side kholo. Har section mein pehle entry point dekho, phir function call follow karo. Line numbers current source ke hain. Code badalne par function names se bhi navigate kar sakte ho.
+| Area | Start here |
+|---|---|
+| Concurrency | [Python baseline](#2-python-baseline) · [OpenMP](#4-cpp-and-openmp) · [Worker pool](#8-phase-4-worker-pool) |
+| Model internals | [Qwen](#9-phase-51-inspecting-qwen) · [RMSNorm](#11-phase-53-rmsnorm) · [Sampling](#15-phase-7-sampling) |
+| Memory | [KV cache](#16-phase-8-kv-cache) · [Paged allocation](#17-phase-9-paged-kv-cache) · [Prefix sharing](#18-phase-10-shared-prefix-caching) |
+| Scheduling | [Continuous batching](#20-phase-12-continuous-batching) · [Mixed batches](#21-phase-125-mixed-batching) |
+| Serving | [HTTP](#23-phase-14-http-serving) · [Streaming](#24-phase-15-streaming-and-cancellation) · [Metrics](#27-phase-18-live-inference-metrics) |
+| Hardware experiments | [Native kernel](#22-phase-13-python-and-c-integration) · [INT8](#25-phase-16-weight-only-int8) · [Intel accelerators](#26-phase-17-intel-gpu-and-npu-feasibility) |
+| Operations | [Dashboard](#28-phase-19-nextjs-monitoring-dashboard) · [Benchmarks](#29-phase-20-inference-performance-benchmarks) · [Compose and CI](#30-phase-21-local-deployment-and-continuous-integration) |
 
 ## 1. Entry points
 
@@ -42,7 +28,7 @@ Project folder ka apna execution order nahi hota. Command decide karti hai ki co
 | `python -m experiments.concurrency.cpu_bound` | Python imports run_burst from baseline, then calls cpu_bound.main | Three configurations ka comparison |
 | `.\build\cpu_bound.exe` | Compiled C++ program enters main | 15 successful trials ke baad exit 0, verification fail hone par exit 1 |
 
-Python commands ke liye project environment activate karo ya `python` ki jagah `.\.venv\Scripts\python.exe` use karo. API command requires Uvicorn. Model script ko first load par weights download karne pad sakte hain. C++ executable ko pehle [build](../README.md#reproduce-from-the-repository-root) karo.
+Python commands ke liye project environment activate karo ya `python` ki jagah `.\.venv\Scripts\python.exe` use karo. API command requires Uvicorn. Model script ko first load par weights download karne pad sakte hain. C++ executable ko pehle [build](engineering-log.md#reproduce-from-the-repository-root) karo.
 
 ### Day 1 · Ek request ko follow karo
 
@@ -175,7 +161,7 @@ B ka wait = start − arrival. Service = finish − start. Latency = finish − 
 
 Same arrival ke kaaran burst duration maximum latency hai. Three workers mein last printed row C ki 100 ms hai, lekin A 300 ms par finish hota hai. Throughput = 3 / 0.300 = 10 requests per second for this ideal burst. Agar arrivals different hon, first arrival se last finish tak interval calculate karo.
 
-**Current source vs earlier notes.** Simplified file mein explicit while loops, submit, result aur normal Timing class use hote hain. Purane generator, yield, pool.map aur property version ko current control flow mein mat dhundo. Simplified rerun mein 451.5 ms aur 301.6 ms record hue. [Original measurements](../README.md#phase-4-experiment-log) alag run se hain.
+**Current source vs earlier notes.** Simplified file mein explicit while loops, submit, result aur normal Timing class use hote hain. Purane generator, yield, pool.map aur property version ko current control flow mein mat dhundo. Simplified rerun mein 451.5 ms aur 301.6 ms record hue. [Original measurements](engineering-log.md#phase-4-experiment-log) alag run se hain.
 
 ## 3. Python CPU work
 
@@ -254,7 +240,7 @@ Open [cpu_bound.cpp](../cpp/experiments/cpu_bound.cpp). **Reading order** — ma
 
 ### Build aur run mein difference
 
-[Exact PowerShell commands](../README.md#reproduce-from-the-repository-root) project root se run karo. Compile stage source ko object file mein convert karti hai. Link stage compiled code ko OpenMP runtime se connect karke executable banati hai. Benchmark tab start hota hai jab executable run karte ho.
+[Exact PowerShell commands](engineering-log.md#reproduce-from-the-repository-root) project root se run karo. Compile stage source ko object file mein convert karti hai. Link stage compiled code ko OpenMP runtime se connect karke executable banati hai. Benchmark tab start hota hai jab executable run karte ho.
 
 | Flag or file | Kaam |
 |---|---|
@@ -475,7 +461,7 @@ Open [lost_update.cpp](../cpp/experiments/lost_update.cpp). Dono workers dono co
 
 **Interview question — Barrier hata dein toh kya bug fix hoga?** Agar T1 ki write ke baad T2 read kare toh 12 mil sakta hai. Dono pehle read karein toh 11 ab bhi possible hai. Barrier hataane se guarantee khatam hoti hai. Correct fix poore increment ko atomic banana hai.
 
-PowerShell mein project root se run karo. MinGW ke two-stage build ka reason [README](../README.md#reproduce-from-the-repository-root) mein hai.
+PowerShell mein project root se run karo. MinGW ke two-stage build ka reason [engineering log](engineering-log.md#reproduce-from-the-repository-root) mein hai.
 
 ```powershell
 New-Item -ItemType Directory -Force build | Out-Null
@@ -533,7 +519,7 @@ dequeue empty par false deta hai. wait_dequeue unique_lock lekar closed ya work 
 
 Owner shutdown par queue close karta hai, notify_all idle workers ko jagata hai. Pending tasks drain hone ke baad workers exit hote hain. Owner join karta hai. Handler apne pool ko shutdown nahi kar sakta. Pool destroy karne se pehle submitters finish karo. Handler permanently block kare toh shutdown bhi wait karega.
 
-[Python comparison](../experiments/concurrency/compare.py) mein asyncio.gather waits overlap karta hai. ProcessPoolExecutor 16 ranges distribute karta hai. Windows worker import par main guard recursive process creation rokta hai. [Commands aur results](../README.md#phase-4-progress) mein measured times hain. Qwen integration future phase mein hogi.
+[Python comparison](../experiments/concurrency/compare.py) mein asyncio.gather waits overlap karta hai. ProcessPoolExecutor 16 ranges distribute karta hai. Windows worker import par main guard recursive process creation rokta hai. [Commands aur results](engineering-log.md#phase-4-progress) mein measured times hain. Qwen integration future phase mein hogi.
 
 ## 9. Phase 5.1 Inspecting Qwen
 
@@ -1089,7 +1075,7 @@ Logical lengths advance after the vocabulary projection succeeds. On a failed sh
 | Four threads | Phase 11 | 6.68 | 244.61 | 576.54 | 1393.55 |
 | Four threads | Phase 12 | 7.65 | 205.54 | 529.71 | 1239.86 |
 
-Use the [README commands](../README.md) in a fresh PowerShell session. Omit the two thread settings for the default run. Four threads gave a 14.5% throughput improvement over interleaving. Default settings showed a regression despite fewer calls. These separate runs cannot isolate thread overhead from machine load or establish performance for long contexts or GPUs.
+Use the [run commands](engineering-log.md) in a fresh PowerShell session. Omit the two thread settings for the default run. Four threads gave a 14.5% throughput improvement over interleaving. Default settings showed a regression despite fewer calls. These separate runs cannot isolate thread overhead from machine load or establish performance for long contexts or GPUs.
 
 Verification passed with 88 Python tests (`.\.venv\Scripts\python.exe -m pytest -q`) and the standalone allocator (`.\build\test_block_allocator.exe`). The [scheduler tests](../tests/test_decode_scheduler.py) compare logits with full recomputation and check seeded sampling on a miniature Qwen.
 
@@ -1099,7 +1085,7 @@ Phase 12 returns events only after the whole round. If B arrives while A is stre
 
 ### Run the example
 
-Use the offline environment settings in the [README](../README.md). The following Python runs from the project root with the local model available.
+Use the offline environment settings in the [engineering log](engineering-log.md). The following Python runs from the project root with the local model available.
 
 ```python
 from app.model_loader import ModelLoader
@@ -1250,11 +1236,11 @@ Total milliseconds in trial order, rounded to integers, were 2452, 2408, 2302, 2
 
 **Why does inference mode matter?** Raw writes create no autograd graph. Training needs the PyTorch expression to compute gradients.
 
-**How would you verify correctness?** Compare tensors within tolerance, then compare actual generated IDs. Even a small change can reverse two nearly tied logits. [Tests](../tests/test_native_rms.py) also cover odd widths, zero vectors, missing libraries, error recovery and fallback. See the [README](../README.md) for commands.
+**How would you verify correctness?** Compare tensors within tolerance, then compare actual generated IDs. Even a small change can reverse two nearly tied logits. [Tests](../tests/test_native_rms.py) also cover odd widths, zero vectors, missing libraries, error recovery and fallback. See the [engineering log](engineering-log.md) for commands.
 
 ## 23. Phase 14 HTTP serving
 
-This section describes the Phase 14 baseline at `fcc4c21`. Phase 15 replaces the future, streaming rejection and unbounded queue. See [current startup commands](../README.md#run-phase-15-on-windows).
+This section describes the Phase 14 baseline at `fcc4c21`. Phase 15 replaces the future, streaming rejection and unbounded queue. See [current startup commands](engineering-log.md#run-phase-15-on-windows).
 
 ### What changed and why
 
@@ -1389,7 +1375,7 @@ The smoke test used offline Qwen on CPU FP32 with four OpenMP and MKL threads. T
 
 ### From one tensor to one visible fragment
 
-[Run the server and both curl clients](../README.md#run-phase-15-on-windows). Start with the France prompt, temperature zero, max_tokens four and stream true. Leave stream out for the Phase 14 JSON shape, including usage. The legacy /generate route still accepts only its original fields.
+[Run the server and both curl clients](engineering-log.md#run-phase-15-on-windows). Start with the France prompt, temperature zero, max_tokens four and stream true. Leave stream out for the Phase 14 JSON shape, including usage. The legacy /generate route still accepts only its original fields.
 
 1. FastAPI validates the body. [CompletionResponse](../app/main.py#L110) runs a disconnect listener alongside generation. After the body has been read, the server can signal http.disconnect even while the response is waiting for its first token.
 2. [Engine.submit](../app/engine.py#L115) inserts an ID and job into a FIFO dictionary and wakes the worker. A dictionary lets a departing client remove its own waiting job directly. Only the event loop edits this dictionary. No await separates the capacity check from insertion.
@@ -1650,7 +1636,7 @@ Phase 17 timed a fixed workload. A running service has a different problem. If a
 
 ### Follow one request
 
-Start the server using the [README](../README.md). In a second PowerShell window run the following.
+Start the server using the [engineering log](engineering-log.md). In a second PowerShell window run the following.
 
 ~~~powershell
 $base = "http://127.0.0.1:8000"
@@ -1731,7 +1717,7 @@ Poll GET /metrics from the Next.js server once per second with caching disabled.
 
 ## 28. Phase 19 Next.js monitoring dashboard
 
-Phase 18 produces one snapshot. Phase 19 keeps enough snapshots to see how load, output rate and latency move together. Start with the [README commands](../README.md#phase-19--nextjs-monitoring-dashboard). The page starts empty until a real snapshot arrives.
+Phase 18 produces one snapshot. Phase 19 keeps enough snapshots to see how load, output rate and latency move together. Start with the [run commands](engineering-log.md#phase-19--nextjs-monitoring-dashboard). The page starts empty until a real snapshot arrives.
 
 ![Dashboard with simulated test traffic](dashboard.png)
 
@@ -1826,7 +1812,7 @@ The dashboard tells you what is happening now. A controlled benchmark asks what 
 
 ### Reproduce the experiment
 
-Use the [README commands](../README.md#phase-20--inference-performance-benchmarks) in PowerShell. Close unrelated heavy workloads first. The [runner](../experiments/benchmark_serving.py) uses loopback HTTP on an automatically allocated port. It runs clients, Uvicorn and the model in one process. Neither the dashboard nor a separate API instance is required.
+Use the [run commands](engineering-log.md#phase-20--inference-performance-benchmarks) in PowerShell. Close unrelated heavy workloads first. The [runner](../experiments/benchmark_serving.py) uses loopback HTTP on an automatically allocated port. It runs clients, Uvicorn and the model in one process. Neither the dashboard nor a separate API instance is required.
 
 For a longer run, use the same environment and increase the number of bursts per case. Run these commands independently of the timed run when checking the code.
 
@@ -1906,7 +1892,7 @@ All 158 Python tests and three dashboard unit tests passed. [Phase 20 tests](../
 
 ## 30. Phase 21 Local deployment and continuous integration
 
-Phase 20 measured one machine. Phase 21 packages the same serving path so someone else can start it and check the interfaces. Start with the [PowerShell commands](../README.md#phase-21--local-deployment-and-continuous-integration).
+Phase 20 measured one machine. Phase 21 packages the same serving path so someone else can start it and check the interfaces. Start with the [PowerShell commands](engineering-log.md#phase-21--local-deployment-and-continuous-integration).
 
 ### Follow one request
 
